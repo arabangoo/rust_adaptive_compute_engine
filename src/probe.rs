@@ -24,6 +24,8 @@ const CHILD: &str = "ACE_PROBE_CHILD";
 const RETRY_AFTER: u64 = 7 * 24 * 3600;
 /// 이보다 오래된 시도 표식은 그 프로세스가 죽었다는 증거로 본다.
 const STALE_MARK: u64 = 60;
+/// 자식이 스스로 포기하는 시간. 제한 시간은 부모가 재고, 이것은 부모가 먼저 사라졌을 때만 쓰인다.
+const CHILD_LIMIT: Duration = Duration::from_secs(600);
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -97,8 +99,47 @@ fn child(backend: Backend) -> Result<()> {
     let adapter = adapter(backend.wgpu(), software())?;
     println!("adapter\t{}", identity(&adapter.get_info()));
     let _ = std::io::stdout().flush();
-    let gpu = Gpu::open(&adapter, Duration::from_secs(20))?;
-    self_test(&gpu)
+    let gpu = Gpu::open(&adapter, CHILD_LIMIT, true)?;
+    self_test(&gpu, Precision::Exact)?;
+    // 정수 커널이 안 되는 것은 GPU를 버릴 이유가 아니다. FP32 커널로 계산하면 된다.
+    let integer = self_test(&gpu, Precision::Fast).and_then(|()| match forced_integer() {
+        Some(wanted) => Ok(wanted),
+        None => integer_is_faster(&gpu),
+    });
+    println!("integer\t{}", matches!(integer, Ok(true)));
+    if forced_integer() == Some(true) {
+        integer?;
+    }
+    // 실패한 시험이 장치를 망가뜨렸으면 FP32 커널도 믿을 수 없다.
+    gpu.check()
+}
+
+/// 시험할 때 정수 커널을 쓰거나 쓰지 않게 강제한다.
+fn forced_integer() -> Option<bool> {
+    match std::env::var("ACE_GPU_INTEGER").ok()?.as_str() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// 바이트 내적 명령이 없는 장치는 그것을 흉내 내느라 FP32보다 느릴 수 있다. 재서 고른다.
+fn integer_is_faster(gpu: &Arc<Gpu>) -> Result<bool> {
+    const ROWS: usize = 128;
+    let mut next = noise();
+    let program = Program::matmul(&weight(Format::Q4K, 2048, 2048, &mut next)?)?;
+    let x: Vec<f32> = (0..ROWS * 2048).map(|_| next()).collect();
+    let mut y = vec![0.0; ROWS * 2048];
+    let mut best = |precision| -> Result<Duration> {
+        let region = GpuRegion::new(gpu, program.lower(), precision, usize::MAX)?;
+        let mut best = Duration::MAX;
+        // 첫 실행에는 버퍼를 만드는 시간이 섞인다. 가장 빠른 값만 쓰므로 따로 버리지 않는다.
+        for _ in 0..8 {
+            best = best.min(region.run(&x, &mut y)?.execute);
+        }
+        Ok(best)
+    };
+    Ok(best(Precision::Fast)? < best(Precision::Exact)?)
 }
 
 /// 소프트웨어 래스터라이저를 허용할지. CI처럼 GPU가 없는 곳에서 GPU 경로를 시험할 때만 켠다.
@@ -118,22 +159,39 @@ fn identity(info: &wgpu::AdapterInfo) -> String {
     ))
 }
 
-/// 모든 셰이더 종류를 CPU 계산과 비교한다.
-fn self_test(gpu: &Arc<Gpu>) -> Result<()> {
+/// -1에서 1까지의 난수.
+fn noise() -> impl FnMut() -> f32 {
     let mut seed = 1u32;
-    let mut next = || {
+    move || {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
-    };
-    let mut weight = |format: Format, inputs: usize, outputs: usize| {
-        let data: Vec<u8> = (0..format.row_bytes(inputs) * outputs / 4 + 1)
-            .flat_map(|_| match format {
-                Format::F32 => next().to_le_bytes(),
-                _ => next().to_bits().rotate_left(9).to_le_bytes(),
-            })
-            .take(format.row_bytes(inputs) * outputs)
-            .collect();
-        Weight::new(format, inputs, outputs, tame(format, data))
+    }
+}
+
+fn weight(
+    format: Format,
+    inputs: usize,
+    outputs: usize,
+    next: &mut impl FnMut() -> f32,
+) -> Result<Weight> {
+    let data: Vec<u8> = (0..format.row_bytes(inputs) * outputs / 4 + 1)
+        .flat_map(|_| match format {
+            Format::F32 => next().to_le_bytes(),
+            _ => next().to_bits().rotate_left(9).to_le_bytes(),
+        })
+        .take(format.row_bytes(inputs) * outputs)
+        .collect();
+    Weight::new(format, inputs, outputs, tame(format, data))
+}
+
+/// 모든 셰이더 종류를 CPU 계산과 비교한다.
+fn self_test(gpu: &Arc<Gpu>, precision: Precision) -> Result<()> {
+    let mut next = noise();
+    let mut weight = |format, inputs, outputs| weight(format, inputs, outputs, &mut next);
+    let tolerance = match precision {
+        Precision::Exact => 1e-4,
+        // 앞 단계의 미세한 차이로 반올림이 갈리는 원소가 있다.
+        Precision::Fast => 1e-3,
     };
     // 내부 차원이 크면 오류 없이 틀린 답을 내는 장치가 알려져 있어 큰 형상도 넣는다.
     let mut programs: Vec<(Program, usize)> = vec![];
@@ -163,17 +221,17 @@ fn self_test(gpu: &Arc<Gpu>) -> Result<()> {
             .collect();
         let mut want = vec![0.0; rows * program.output_width()];
         let mut got = want.clone();
-        CpuRegion::new(program.lower(), Precision::Exact).run(&x, &mut want)?;
-        GpuRegion::new(gpu, program.lower(), usize::MAX)?.run(&x, &mut got)?;
+        CpuRegion::new(program.lower(), precision).run(&x, &mut want)?;
+        GpuRegion::new(gpu, program.lower(), precision, usize::MAX)?.run(&x, &mut got)?;
         let (mut error, mut size) = (0f64, 0f64);
         for (a, b) in got.iter().zip(&want) {
             error += f64::from(a - b).powi(2);
             size += f64::from(*b).powi(2);
         }
         let relative = (error / size).sqrt();
-        if relative.is_nan() || relative >= 1e-4 {
+        if relative.is_nan() || relative >= tolerance {
             return Err(Error::Unsupported(format!(
-                "wrong answer in self test {i}: relative error {relative:e}"
+                "wrong answer in self test {i} ({precision:?}): relative error {relative:e}"
             )));
         }
     }
@@ -201,6 +259,8 @@ pub struct ProbeReport {
     pub backend: Backend,
     /// 장치 이름과 드라이버. 알아내기 전에 실패하면 비어 있다.
     pub adapter: String,
+    /// [`Precision::Fast`]를 GPU에서도 8비트 정수로 계산하는지. 아니면 GPU 쪽은 FP32로 계산한다.
+    pub integer: bool,
     /// 쓰지 않는 이유. 통과했으면 `None`이다.
     pub failure: Option<String>,
 }
@@ -224,6 +284,7 @@ pub(crate) fn open(
         let mut report = ProbeReport {
             backend,
             adapter: String::new(),
+            integer: false,
             failure: None,
         };
         let opened = open_one(backend, settings, dir, &mut report);
@@ -250,6 +311,7 @@ fn open_one(
         let entry = entry(
             backend,
             "",
+            false,
             Some("the process died while opening this backend"),
         );
         store::merge(file, &BTreeMap::from([entry.clone()]));
@@ -260,6 +322,7 @@ fn open_one(
         failure: Some(why),
         adapter,
         at,
+        ..
     }) = &known
         && store::now().saturating_sub(*at) < RETRY_AFTER
     {
@@ -268,13 +331,18 @@ fn open_one(
             "{why} (remembered; delete the probe cache to retry)"
         )));
     }
-    let mut passed = known.filter(|k| k.failure.is_none()).map(|k| k.adapter);
+    let mut passed = known
+        .filter(|k| k.failure.is_none())
+        .map(|k| (k.adapter, k.integer));
     // 저장한 결과가 지금 드라이버의 것이 아니면 한 번 더 시험한다.
     loop {
         let expected = match passed.take() {
-            Some(adapter) => adapter,
+            Some((adapter, integer)) => {
+                report.integer = integer;
+                adapter
+            }
             None => {
-                let result = run_probe(backend, settings, &mut report.adapter);
+                let result = run_probe(backend, settings, report);
                 // 시험을 시작하지 못한 것은 장치의 문제가 아니므로 기억하지 않는다.
                 if let Some(file) = &file
                     && !matches!(result, Err(ProbeError::NotRun(_)))
@@ -282,7 +350,12 @@ fn open_one(
                     let failure = result.as_ref().err().map(ToString::to_string);
                     store::merge(
                         file,
-                        &BTreeMap::from([entry(backend, &report.adapter, failure.as_deref())]),
+                        &BTreeMap::from([entry(
+                            backend,
+                            &report.adapter,
+                            report.integer,
+                            failure.as_deref(),
+                        )]),
                     );
                 }
                 result.map_err(|e| Error::Unsupported(e.to_string()))?;
@@ -301,7 +374,7 @@ fn open_one(
         }
         report.adapter = found;
         let mark = dir.map(|d| Mark::set(d, backend));
-        let gpu = Gpu::open(&adapter, settings.timeout);
+        let gpu = Gpu::open(&adapter, settings.timeout, report.integer);
         drop(mark);
         return gpu;
     }
@@ -310,14 +383,20 @@ fn open_one(
 struct Stored {
     at: u64,
     adapter: String,
+    integer: bool,
     failure: Option<String>,
 }
 
-/// 저장 형식은 `시각;장치;실패 이유`다. 통과했으면 이유가 비어 있다.
-fn entry(backend: Backend, adapter: &str, failure: Option<&str>) -> (String, String) {
+/// 저장 형식은 `시각;장치;정수 커널;실패 이유`다. 통과했으면 이유가 비어 있다.
+fn entry(
+    backend: Backend,
+    adapter: &str,
+    integer: bool,
+    failure: Option<&str>,
+) -> (String, String) {
     let clean = |s: &str| store::line(s).replace(';', ",");
     let value = format!(
-        "{};{};{}",
+        "{};{};{integer};{}",
         store::now(),
         clean(adapter),
         clean(failure.unwrap_or(""))
@@ -327,11 +406,13 @@ fn entry(backend: Backend, adapter: &str, failure: Option<&str>) -> (String, Str
 
 impl Stored {
     fn parse(text: &str) -> Option<Self> {
-        let mut parts = text.splitn(3, ';');
-        let (at, adapter, failure) = (parts.next()?.parse().ok()?, parts.next()?, parts.next()?);
+        let mut parts = text.splitn(4, ';');
+        let (at, adapter) = (parts.next()?.parse().ok()?, parts.next()?);
+        let (integer, failure) = (parts.next()?.parse().ok()?, parts.next()?);
         Some(Self {
             at,
             adapter: adapter.to_owned(),
+            integer,
             failure: (!failure.is_empty()).then(|| failure.to_owned()),
         })
     }
@@ -402,7 +483,7 @@ fn probe_program(settings: &Settings) -> Option<PathBuf> {
 fn run_probe(
     backend: Backend,
     settings: &Settings,
-    adapter: &mut String,
+    report: &mut ProbeReport,
 ) -> std::result::Result<(), ProbeError> {
     let not_run = |m: String| ProbeError::NotRun(m);
     let program = probe_program(settings).ok_or_else(|| {
@@ -438,14 +519,17 @@ fn run_probe(
         text.lines()
             .find_map(|l| l.strip_prefix(name)?.strip_prefix('\t'))
     };
-    *adapter = field("adapter").unwrap_or_default().to_owned();
+    report.adapter = field("adapter").unwrap_or_default().to_owned();
+    report.integer = field("integer") == Some("true");
     let failed = |m: String| Err(ProbeError::Failed(m));
     match status {
         None => failed(format!(
             "the probe did not finish within {:?}",
             settings.timeout
         )),
-        Some(s) if s.success() && text.lines().any(|l| l == "ok") && !adapter.is_empty() => Ok(()),
+        Some(s) if s.success() && text.lines().any(|l| l == "ok") && !report.adapter.is_empty() => {
+            Ok(())
+        }
         Some(s) => match field("failed") {
             Some(why) => failed(why.to_owned()),
             None if s.success() => Err(not_run(format!("{} is not a probe", program.display()))),
@@ -460,14 +544,15 @@ mod tests {
 
     #[test]
     fn stored_results_round_trip() {
-        let (_, v) = entry(Backend::Dx12, "Iris; Xe\n1", Some("died\t(1)"));
+        let (_, v) = entry(Backend::Dx12, "Iris; Xe\n1", false, Some("died\t(1)"));
         let s = Stored::parse(&v).unwrap();
         assert_eq!(
             (s.adapter.as_str(), s.failure.as_deref()),
             ("Iris, Xe 1", Some("died (1)"))
         );
-        let (_, v) = entry(Backend::Dx12, "a", None);
-        assert_eq!(Stored::parse(&v).unwrap().failure, None);
+        let (_, v) = entry(Backend::Dx12, "a", true, None);
+        let s = Stored::parse(&v).unwrap();
+        assert_eq!((s.integer, s.failure), (true, None));
         assert!(Stored::parse("garbage").is_none());
     }
 

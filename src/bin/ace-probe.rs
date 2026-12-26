@@ -9,6 +9,10 @@ fn main() {
     for r in engine.probe_reports() {
         let result = r.failure.as_deref().unwrap_or("ok");
         println!("{:?}: {result}\n  {}", r.backend, r.adapter);
+        if r.failure.is_none() {
+            let kernels = if r.integer { "8-bit integer" } else { "f32" };
+            println!("  fast precision runs on {kernels} kernels");
+        }
     }
     println!("using: {}", engine.gpu_name().unwrap_or("CPU only"));
 }

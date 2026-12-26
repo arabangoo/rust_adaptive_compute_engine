@@ -44,10 +44,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      # 소프트웨어 GPU에서 무엇이 더 빠른지와 관계없이 두 종류의 커널을 모두 시험한다.
       - run: cargo test --locked --release
         env:
           ACE_ALLOW_SOFTWARE: 1
           ACE_REQUIRE_GPU: 1
+          ACE_GPU_INTEGER: 1
+      - run: cargo test --locked --release
+        env:
+          ACE_ALLOW_SOFTWARE: 1
+          ACE_REQUIRE_GPU: 1
+          ACE_GPU_INTEGER: 0
 
   lint:
     runs-on: ubuntu-latest

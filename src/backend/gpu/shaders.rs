@@ -2,6 +2,9 @@
 //!
 //! GPU 안의 값은 모두 `[열][행 4개 묶음]`으로 전치해 둔다. 타일 하나가 행 16개를 연속으로 읽는다.
 //!
+//! Windows에서는 대부분 이 원본을 미리 번역한 DXIL을 실행한다([`super::dxil`]). 원본을 고치면 다시 번역해야 한다.
+//! 바인딩은 읽는 버퍼, 쓰는 버퍼, 파라미터 순서로 적는다.
+//!
 //! 반복 횟수를 일부러 유니폼에서 읽는다. 상수로 적으면 Windows 기본 컴파일러(FXC)가 반복문을
 //! 모두 펼치느라 컴파일이 몇 분이 지나도 끝나지 않는다. 결과도 전치 배치로 곧장 써서 배열을
 //! 동적 번호로 읽는 코드를 만들지 않는다. 그 코드도 FXC를 멈추게 한다.
@@ -16,6 +19,14 @@ pub const THREADS: usize = 128;
 const COLUMNS: usize = 2;
 /// 작업 묶음 하나가 맡는 출력 수.
 pub const GROUP_OUTPUTS: usize = THREADS * COLUMNS;
+/// 정수 행렬 곱에서 작업 묶음 하나가 맡는 출력 수. 스레드마다 출력 하나다.
+pub const INTEGER_OUTPUTS: usize = 128;
+/// 정수 행렬 곱에서 작업 묶음 하나가 맡는 행 수.
+pub const INTEGER_ROWS: usize = 32;
+/// 양자화 셰이더의 스레드 수.
+pub const QUANTIZE_THREADS: usize = 64;
+/// 양자화한 입력에 딸린 값의 수. 블록마다 배율 하나와, 32개씩 더해 배율을 곱한 값 여덟이다.
+pub const SIDE: usize = 9;
 /// 원소별 셰이더의 스레드 수.
 pub const MAP_THREADS: usize = 256;
 
@@ -179,6 +190,194 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l:
         s += " }\n";
     }
     s += "}\n";
+    s
+}
+
+/// 입력을 256개마다 배율 하나를 갖는 8비트 정수로 줄인다. CPU의 정수 커널과 같은 산술이다.
+///
+/// 스레드 하나가 블록 하나를 행 네 개만큼 맡는다.
+pub fn quantize() -> String {
+    format!(
+        "{PARAMS}@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> q: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> side: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size({QUANTIZE_THREADS})
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l: u32) {{
+  let i = g.x * {QUANTIZE_THREADS}u + l;
+  if (i >= p.kb * p.mp4) {{ return; }}
+  let b = i / p.mp4; let r = i % p.mp4;
+  var top = vec4<f32>(0.0); var odd = vec4<u32>(0u);
+  for (var e = 0u; e < p.c8 * 32u; e++) {{
+    let v = x[(b * 256u + e) * p.mp4 + r];
+    top = max(top, abs(v));
+    odd |= vec4<u32>((bitcast<vec4<u32>>(v) & vec4<u32>(0x7f800000u)) == vec4<u32>(0x7f800000u));
+  }}
+  let inverse = select(vec4<f32>(0.0), 127.0 / top, top > vec4<f32>(0.0));
+  // 유한하지 않은 입력은 정수로 나타낼 수 없다. 배율로 흘려보내 결과가 NaN이 되게 한다.
+  let nan = bitcast<f32>(p.m | 0x7fc00000u);
+  let scale = select(top / 127.0, vec4<f32>(nan), odd != vec4<u32>(0u));
+  side[b * {SIDE}u * p.mp4 + r] = scale;
+  for (var j = 0u; j < p.c8; j++) {{
+    var sum = vec4<i32>(0);
+    for (var d = 0u; d < p.c8; d++) {{
+      var word = vec4<u32>(0u);
+      for (var s = 0u; s < p.c4; s++) {{
+        let v = vec4<i32>(round(x[(b * 256u + j * 32u + d * 4u + s) * p.mp4 + r] * inverse));
+        sum += v;
+        word |= (bitcast<vec4<u32>>(v) & vec4<u32>(255u)) << vec4<u32>(8u * s);
+      }}
+      q[(b * 64u + j * 8u + d) * p.mp4 + r] = word;
+    }}
+    side[(b * {SIDE}u + 1u + j) * p.mp4 + r] = scale * vec4<f32>(sum);
+  }}
+}}\n"
+    )
+}
+
+/// 8비트 정수 행렬 곱. 바이트 네 쌍을 곱해 더하는 명령 하나를 쓴다.
+///
+/// 반복문을 직접 펼쳐 적고 누적값을 절반씩 나눠 구하는 것은 레지스터가 넘치지 않게 하기 위해서다.
+pub fn integer_matmul(format: Format) -> String {
+    const Q: usize = INTEGER_ROWS / 4;
+    let words = block_words(format);
+    let mut s = format!(
+        "{PARAMS}@group(0) @binding(0) var<storage, read> w: array<u32>;
+@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> side: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> c: array<vec4<f32>>;
+@group(0) @binding(4) var<uniform> p: P;
+var<workgroup> t: array<vec4<u32>, {}>;
+var<workgroup> z: array<vec4<f32>, {}>;
+fn dot4(x: u32, v: vec4<u32>) -> vec4<i32> {{
+  return vec4<i32>(dot4I8Packed(x, v.x), dot4I8Packed(x, v.y), dot4I8Packed(x, v.z), dot4I8Packed(x, v.w));
+}}
+",
+        64 * Q,
+        SIDE * Q
+    );
+    s += match format {
+        Format::Q4K => {
+            "fn scale_min(half: u32, s: u32, h: vec4<u32>) -> vec2<u32> {
+  let x = (h.y >> s) & 255u; let y = (h.z >> s) & 255u; let z = (h.w >> s) & 255u;
+  let low = vec2<u32>(x & 63u, y & 63u);
+  let high = vec2<u32>((z & 15u) | ((x >> 6u) << 4u), (z >> 4u) | ((y >> 6u) << 4u));
+  return select(high, low, half < 2u);
+}
+"
+        }
+        Format::Q6K => {
+            "// 0에서 63까지의 값 네 개에서 32씩 뺀다. 바이트 사이로 자리 내림이 넘어가지 않는다.
+fn centered(low: u32, high: u32) -> u32 {
+  let x = (low & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4u);
+  return ((x | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+}
+"
+        }
+        Format::F32 => unreachable!("f32 weights use the f32 kernel"),
+    };
+    // 가중치는 행 묶음이 바뀌어도 같으므로 행 방향(x)을 먼저 돌아 캐시에 남은 것을 다시 쓴다.
+    let _ = writeln!(
+        s,
+        "@compute @workgroup_size({INTEGER_OUTPUTS})
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l: u32) {{
+  let o = g.y * {INTEGER_OUTPUTS}u + l; let n = min(o, p.n - 1u); let y = g.x * {Q}u;"
+    );
+    for q in 0..Q {
+        let _ = writeln!(s, "  var f{q} = vec4<f32>(0.0);");
+    }
+    let _ = writeln!(
+        s,
+        "  for (var b = 0u; b < p.kb; b++) {{
+    for (var e = l; e < {}u; e += {INTEGER_OUTPUTS}u) {{ t[e] = a[(b * 64u + e / {Q}u) * p.mp4 + y + e % {Q}u]; }}
+    for (var e = l; e < {}u; e += {INTEGER_OUTPUTS}u) {{ z[e] = side[(b * {SIDE}u + e / {Q}u) * p.mp4 + y + e % {Q}u]; }}
+    workgroupBarrier();
+    let at = (n * p.kb + b) * {words}u;",
+        64 * Q,
+        SIDE * Q
+    );
+    for q in 0..Q {
+        let _ = writeln!(s, "    var i{q} = vec4<i32>(0);");
+    }
+    let each = |f: &dyn Fn(usize) -> String| (0..Q).map(f).collect::<String>();
+    let zero = each(&|q| format!(" var u{q} = vec4<i32>(0);"));
+    let scaled = each(&|q| format!(" i{q} += u{q} * scale;"));
+    match format {
+        Format::Q4K => {
+            s += "    let h = vec4<u32>(w[at], w[at + 1u], w[at + 2u], w[at + 3u]); let d = unpack2x16float(h.x);
+    for (var j = 0u; j < 4u; j++) {
+      let shift = (j & 1u) * 16u;\n";
+            for half in 0..2 {
+                let _ = writeln!(
+                    s,
+                    "      {{ let scale = i32(scale_min(j, shift + {}u, h).x);{zero}",
+                    half * 8
+                );
+                for r in 0..8 {
+                    let _ = writeln!(
+                        s,
+                        "        {{ let v = (w[at + 4u + j * 8u + {r}u] >> {}u) & 0x0f0f0f0fu;{} }}",
+                        half * 4,
+                        each(&|q| format!(
+                            " u{q} += dot4(v, t[(j * 16u + {}u) * {Q}u + {q}u]);",
+                            half * 8 + r
+                        ))
+                    );
+                }
+                let _ = writeln!(s, "       {scaled} }}");
+            }
+            s += "    }\n";
+            for j in 0..8 {
+                let _ = writeln!(
+                    s,
+                    "    let m{j} = f32(scale_min({}u, {}u, h).y) * d.y;",
+                    j / 2,
+                    (j % 4) * 8
+                );
+            }
+            for q in 0..Q {
+                let mins: Vec<String> = (0..8)
+                    .map(|j| format!("z[{}u] * m{j}", (1 + j) * Q + q))
+                    .collect();
+                let _ = writeln!(
+                    s,
+                    "    f{q} += vec4<f32>(i{q}) * (z[{q}u] * d.x) - ({});",
+                    mins.join(" + ")
+                );
+            }
+        }
+        Format::Q6K => {
+            s += "    let d = unpack2x16float(w[at + 52u]).x;
+    for (var j = 0u; j < 8u; j++) {
+      let part = j & 3u; let low = at + (j >> 2u) * 16u + (part & 1u) * 8u; let high = at + 32u + (j >> 2u) * 8u;
+      let ls = (part >> 1u) * 4u; let hs = part * 2u; let scales = w[at + 48u + (j >> 1u)] >> ((j & 1u) * 16u);\n";
+            for half in 0..2 {
+                let _ = writeln!(
+                    s,
+                    "      {{ let scale = bitcast<i32>(scales << {}u) >> 24u;{zero}",
+                    24 - half * 8
+                );
+                for r in half * 4..half * 4 + 4 {
+                    let _ = writeln!(
+                        s,
+                        "        {{ let v = centered(w[low + {r}u] >> ls, w[high + {r}u] >> hs);{} }}",
+                        each(&|q| format!(" u{q} += dot4(v, t[(j * 8u + {r}u) * {Q}u + {q}u]);"))
+                    );
+                }
+                let _ = writeln!(s, "       {scaled} }}");
+            }
+            s += "    }\n";
+            for q in 0..Q {
+                let _ = writeln!(s, "    f{q} += vec4<f32>(i{q}) * (z[{q}u] * d);");
+            }
+        }
+        Format::F32 => unreachable!(),
+    }
+    let _ = writeln!(
+        s,
+        "    workgroupBarrier();\n  }}\n  if (o < p.n) {{ let e = o * p.mp4 + y;{} }}\n}}",
+        each(&|q| format!(" c[e + {q}u] = f{q};"))
+    );
     s
 }
 

@@ -1,7 +1,7 @@
 use crate::backend::cpu::{CpuRegion, Precision};
 #[cfg(feature = "gpu")]
-use crate::backend::gpu::{Gpu, GpuRegion, TILE};
-use crate::cost::{Line, Planner, Profile, Sample};
+use crate::backend::gpu::{Gpu, GpuRegion, REVISION, TILE};
+use crate::cost::{Line, Profile, STEP, Sample, Sizes};
 use crate::error::{Error, Result};
 #[cfg(feature = "gpu")]
 use crate::probe::{self, Backend, ProbeReport};
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 /// 자동 선택은 이만큼 잇달아 실패한 GPU를 더 부르지 않는다.
 const GIVE_UP: u32 = 3;
-/// 처음 보는 묶음을 재는 행 수.
-const CALIBRATE: [usize; 2] = [16, 128];
+/// 처음 보는 묶음을 재는 행 수. GPU가 빈 행을 채우지 않도록 `STEP`의 배수로 잡는다.
+const CALIBRATE: [usize; 2] = [STEP, 128];
 
 /// 행을 어느 장치에 맡길지.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -216,7 +216,7 @@ impl std::fmt::Debug for Engine {
 }
 
 /// 구조와 형상이 같은 묶음들이 함께 쓰는 성능 상태.
-type State = Arc<Mutex<Planner>>;
+type State = Arc<Mutex<Sizes>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -270,7 +270,7 @@ impl Engine {
         #[cfg(feature = "gpu")]
         let (gpu, gpu_error) = match &self.0.gpu {
             None => (None, Some(Error::Unsupported("no usable GPU".into()))),
-            Some(g) => match GpuRegion::new(g, program.lower(), self.0.budget) {
+            Some(g) => match GpuRegion::new(g, program.lower(), self.0.precision, self.0.budget) {
                 Ok(r) => (Some(Box::new(r) as Box<dyn Region>), None),
                 Err(e) => (None, Some(e)),
             },
@@ -291,12 +291,13 @@ impl Engine {
         #[cfg(feature = "gpu")]
         if let (Some(region), Some(gpu)) = (&kernel.gpu, &self.0.gpu) {
             let key = format!(
-                "{:016x} {:?} {} | {} {}",
+                "{:016x} {:?} {} | {} {} r{REVISION}{}",
                 program.signature(),
                 self.0.precision,
                 self.0.threads,
                 store::line(&format!("{} {}", gpu.info.name, gpu.info.driver_info)),
                 env!("CARGO_PKG_VERSION"),
+                if gpu.integer { " integer" } else { "" },
             );
             let known = lock(&self.0.profiles).get(&key).cloned();
             kernel.state = match known {
@@ -332,26 +333,8 @@ impl Engine {
         }
         let mut all = lock(&self.0.profiles);
         all.entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(Planner::new(profile))))
+            .or_insert_with(|| Arc::new(Mutex::new(Sizes::new(profile))))
             .clone()
-    }
-}
-
-impl Drop for Inner {
-    /// 실행하며 고친 값을 다음 프로세스가 이어 쓰게 한다.
-    fn drop(&mut self) {
-        let Some(file) = &self.profile_file else {
-            return;
-        };
-        let learned: BTreeMap<String, String> = lock(&self.profiles)
-            .iter()
-            .map(|(k, s)| (k.clone(), lock(s)))
-            .filter(|(_, s)| s.runs > 0)
-            .map(|(k, s)| (k, s.profile.encode()))
-            .collect();
-        if !learned.is_empty() {
-            store::merge(file, &learned);
-        }
     }
 }
 
@@ -463,7 +446,7 @@ impl Kernel {
             (policy, &self.state, &outcome)
             && rows > 0
         {
-            lock(state).profile.observe(Sample {
+            lock(state).observe(Sample {
                 rows,
                 gpu_rows,
                 cpu: cpu.total().as_secs_f64(),
@@ -483,7 +466,7 @@ impl Kernel {
     pub fn planned_gpu_rows(&self, rows: usize) -> usize {
         self.state
             .as_ref()
-            .map_or(0, |s| lock(s).profile.choose(rows).gpu_rows)
+            .map_or(0, |s| lock(s).choose(rows).gpu_rows)
     }
 
     fn next_split(&self, rows: usize) -> usize {
@@ -552,7 +535,7 @@ mod tests {
             fixed: 0.0,
             per_row: 1.0,
         };
-        kernel.state = Some(Arc::new(Mutex::new(Planner::new(Profile::new(even, even)))));
+        kernel.state = Some(Arc::new(Mutex::new(Sizes::new(Profile::new(even, even)))));
         for _ in 0..10 {
             let mut out = [0.0; 64];
             kernel.run(&[1.5; 64], &mut out).unwrap();
@@ -563,8 +546,8 @@ mod tests {
 
     #[test]
     fn shares_round_down_to_whole_tiles() {
-        assert_eq!(split_rows(512, 0.6).unwrap(), 304);
-        assert_eq!(split_rows(15, 0.9).unwrap(), 0);
+        assert_eq!(split_rows(512, 0.6).unwrap(), 288);
+        assert_eq!(split_rows(31, 0.9).unwrap(), 0);
         assert_eq!(split_rows(17, 1.0).unwrap(), 17);
         assert!(split_rows(10, f32::NAN).is_err());
         assert!(split_rows(10, 1.1).is_err());

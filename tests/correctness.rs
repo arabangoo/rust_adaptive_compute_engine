@@ -3,7 +3,7 @@ use common::*;
 use rust_adaptive_compute_engine::*;
 use std::sync::LazyLock;
 
-/// 상대 오차 허용치. 정확 등급과 GPU는 FP32 반올림만, 빠름 등급은 8비트 입력까지 감안한다.
+/// 상대 오차 허용치. 정확 등급은 FP32 반올림만, 빠름 등급은 8비트 입력까지 감안한다.
 const EXACT: f64 = 3e-6;
 const FAST: f64 = 2e-2;
 
@@ -11,7 +11,10 @@ fn builder() -> EngineBuilder {
     let b = Engine::builder();
     // 표준 시험 틀은 `main`에서 `probe_hook`을 부르지 않는다.
     #[cfg(feature = "gpu")]
-    let b = b.probe_program(env!("CARGO_BIN_EXE_ace-probe"));
+    let b = b
+        .probe_program(env!("CARGO_BIN_EXE_ace-probe"))
+        // 소프트웨어 GPU는 셰이더를 처음 번역하는 데만 수십 초가 걸린다.
+        .gpu_timeout(std::time::Duration::from_secs(180));
     b
 }
 
@@ -29,13 +32,19 @@ static EXACT_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
     e
 });
 static FAST_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+    let e = engine(Precision::Fast);
     #[cfg(feature = "gpu")]
-    return Engine::builder().cpu_only().cache_dir(None).build();
-    #[cfg(not(feature = "gpu"))]
-    engine(Precision::Fast)
+    if std::env::var_os("ACE_GPU_INTEGER").is_some_and(|v| v == "1") {
+        let used = e
+            .probe_reports()
+            .iter()
+            .any(|r| r.failure.is_none() && r.integer);
+        assert!(used, "ACE_GPU_INTEGER is set: {:?}", e.probe_reports());
+    }
+    e
 });
 
-/// 단일 장치와 분할을 모두 돌려 정답과 비교한다.
+/// 정밀도마다 단일 장치와 분할을 모두 돌려 정답과 비교한다.
 fn check(
     program: &Program,
     rows: usize,
@@ -43,28 +52,26 @@ fn check(
     want: &[f64],
     (exact_limit, fast_limit): (f64, f64),
 ) {
-    let mut out = vec![f32::NAN; want.len()];
-    let kernel = FAST_ENGINE.compile(program).unwrap();
-    kernel.run(x, &mut out).unwrap();
-    let e = relative_error(&out, want);
-    assert!(
-        e < fast_limit,
-        "fast cpu, {rows} rows of {}x{}: {e:e}, want {:?}",
-        program.input_width(),
-        program.output_width(),
-        &want[..want.len().min(2)]
-    );
+    check_with(&FAST_ENGINE, "fast", program, rows, x, want, fast_limit);
+    check_with(&EXACT_ENGINE, "exact", program, rows, x, want, exact_limit);
+}
 
-    let kernel = EXACT_ENGINE.compile(program).unwrap();
+fn check_with(
+    engine: &Engine,
+    name: &str,
+    program: &Program,
+    rows: usize,
+    x: &[f32],
+    want: &[f64],
+    limit: f64,
+) {
+    let mut out = vec![f32::NAN; want.len()];
+    let kernel = engine.compile(program).unwrap();
     let mut policies = vec![Policy::Cpu, Policy::Auto];
     if kernel.gpu_error().is_none() {
         policies.extend([Policy::Gpu, Policy::Split(0.3), Policy::Split(0.7)]);
     } else {
-        assert!(
-            EXACT_ENGINE.gpu_name().is_none(),
-            "{:?}",
-            kernel.gpu_error()
-        );
+        assert!(engine.gpu_name().is_none(), "{:?}", kernel.gpu_error());
     }
     for policy in policies {
         out.fill(f32::NAN);
@@ -75,7 +82,13 @@ fn check(
             r.outcome
         );
         let e = relative_error(&out, want);
-        assert!(e < exact_limit, "{policy:?}, {rows} rows: {e:e}");
+        assert!(
+            e < limit,
+            "{name} {policy:?}, {rows} rows of {}x{}: {e:e}, want {:?}",
+            program.input_width(),
+            program.output_width(),
+            &want[..want.len().min(2)]
+        );
     }
 }
 
@@ -224,6 +237,77 @@ fn a_fixed_split_is_reproducible() {
     assert!(runs.all(|r| r == first));
 }
 
+/// 정수 커널을 쓰면 어느 장치가 맡은 행이든 FP32 반올림만큼만 다르다.
+///
+/// 장치마다 나눗셈의 마지막 자리가 달라, 8비트로 줄일 때 경계에 걸린 원소가 드물게 1만큼 갈린다.
+#[cfg(feature = "gpu")]
+#[test]
+fn both_devices_agree_in_fast_precision() {
+    let mut rng = Rng(10);
+    if !FAST_ENGINE.probe_reports().iter().any(|r| r.integer) {
+        eprintln!("skipped: this GPU does not use the integer kernels");
+        return;
+    }
+    for (format, inputs, outputs) in [
+        (Format::Q4K, 2560, 130),
+        (Format::Q6K, 1024, 300),
+        (Format::Q6K, 256, 1),
+    ] {
+        let program = Program::matmul(&rng.weight(format, inputs, outputs).weight).unwrap();
+        let kernel = FAST_ENGINE.compile(&program).unwrap();
+        let mut differing = 0;
+        for rows in [1, 31, 32, 33, 100] {
+            let x = rng.values(rows * inputs);
+            let mut cpu = vec![0.0; rows * outputs];
+            let mut gpu = cpu.clone();
+            kernel.run_with(Policy::Cpu, &x, &mut cpu).unwrap();
+            kernel.run_with(Policy::Gpu, &x, &mut gpu).unwrap();
+            let e = relative_error(&gpu, &widen(&cpu));
+            assert!(e < 3e-4, "{format:?} {rows} rows: {e:e}");
+            differing += gpu
+                .chunks(outputs)
+                .zip(cpu.chunks(outputs))
+                .filter(|(g, c)| outputs > 1 && relative_error(g, &widen(c)) > 1e-5)
+                .count();
+        }
+        eprintln!("{format:?} {inputs}x{outputs}: {differing} of 197 rows differ");
+        assert!(differing < 10, "{format:?}: {differing} of 197 rows differ");
+    }
+}
+
+/// 유한하지 않은 입력이 섞인 행은 NaN이 되고 다른 행은 그대로다.
+#[test]
+fn bad_inputs_only_affect_their_own_row() {
+    let mut rng = Rng(11);
+    let program = Program::matmul(&rng.weight(Format::Q4K, 512, 40).weight).unwrap();
+    for engine in [&*FAST_ENGINE, &*EXACT_ENGINE] {
+        let kernel = engine.compile(&program).unwrap();
+        let clean = rng.values(40 * 512);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut x = clean.clone();
+            x[5 * 512 + 300] = bad;
+            let mut policies = vec![Policy::Cpu];
+            if kernel.gpu_error().is_none() {
+                policies.push(Policy::Gpu);
+            }
+            for policy in policies {
+                let mut want = vec![0.0; 40 * 40];
+                let mut got = want.clone();
+                kernel.run_with(policy, &clean, &mut want).unwrap();
+                kernel.run_with(policy, &x, &mut got).unwrap();
+                for (row, (got, want)) in got.chunks(40).zip(want.chunks(40)).enumerate() {
+                    if row == 5 {
+                        let finite = got.iter().filter(|v| v.is_finite()).count();
+                        assert_eq!(finite, 0, "{policy:?} {bad}");
+                    } else {
+                        assert_eq!(got, want, "{policy:?} {bad} row {row}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn wrong_lengths_are_errors() {
     let mut rng = Rng(6);
@@ -279,6 +363,33 @@ fn kernels_can_be_called_from_many_threads() {
                 }
             });
         }
+    });
+}
+
+/// 가중치를 올리는 스레드가 다른 스레드가 기다리는 완료 신호를 먼저 처리할 수 있다. 그것을 장치의 고장으로
+/// 여기면 안 된다.
+#[test]
+fn compiling_does_not_disturb_running_kernels() {
+    let mut rng = Rng(13);
+    let small = Program::matmul(&rng.weight(Format::F32, 64, 8).weight).unwrap();
+    let kernel = EXACT_ENGINE.compile(&small).unwrap();
+    if kernel.gpu_error().is_some() {
+        return;
+    }
+    let x = rng.values(32 * 64);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    EXACT_ENGINE.compile(&small).unwrap();
+                }
+            });
+        }
+        let mut out = vec![0.0; 32 * 8];
+        let failed = (0..1000).find_map(|_| kernel.run_with(Policy::Gpu, &x, &mut out).err());
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(failed.is_none(), "{failed:?}");
     });
 }
 

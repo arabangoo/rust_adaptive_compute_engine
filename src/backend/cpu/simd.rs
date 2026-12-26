@@ -1,5 +1,8 @@
 //! 실행 중인 CPU가 지원하는 벡터 명령.
 
+// 벡터 커널은 x86-64에만 있다. 다른 아키텍처는 명령을 고르지 않는다.
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

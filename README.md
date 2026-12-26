@@ -6,14 +6,14 @@ You describe what happens to one row of data: matrix products, normalization, an
 
 | Property | Current source tree |
 | --- | --- |
-| Package version | `0.1.0`, alpha; see [CHANGELOG.md](CHANGELOG.md) |
+| Package version | `0.2.0`, alpha; see [CHANGELOG.md](CHANGELOG.md) |
 | Rust | Edition 2024, Rust 1.89 or later |
 | Default dependencies | `rayon`, `half`, and, through the `gpu` feature, `wgpu` 30, `pollster`, `bytemuck` |
 | GPU access | DirectX 12, Vulkan, or Metal through `wgpu`; no vendor toolkit |
 | Published package | None yet; depend on the Git repository |
 | License | Apache-2.0 |
 
-On a laptop whose CPU and integrated GPU have similar speed, a Qwen3-4B feed-forward block over 512 rows runs 1.6 times as fast as on the faster device alone. [Performance](#12-performance) has the conditions and the cases that do not gain.
+On the laptop used for development, a language model reads a 512-token prompt 1.8 times as fast with this library as with optimized CPU kernels. Its GPU is two to three times as fast as its CPU, and there the engine mostly picks the GPU alone; splitting pays off when the two have similar speed. [Performance](#12-performance) has the conditions, a faster alternative for Intel graphics, and the cases that do not gain.
 
 ## Research foundations
 
@@ -113,21 +113,21 @@ rust_adaptive_compute_engine = { git = "https://github.com/arabangoo/rust_adapti
 
 With `default-features = false` the crate is a CPU engine without graphics dependencies. Programs, weights, policies, and `run_split` stay the same.
 
-No compiler flags are needed. CPU kernels for AVX-512 and AVX2 are chosen at run time. On Windows the shaders compile with the compiler that ships with the system.
+No compiler flags are needed. CPU kernels for AVX-512 and AVX2 are chosen at run time. On Windows the crate carries the common shaders in compiled form, because the shader compiler that ships with the system does not know the integer dot-product instructions of modern GPUs. Your users install nothing. Elementwise combinations that are not included are compiled by the system on first use.
 
 ## 4. Execution model
 
 1. **Lowering.** Unused operations are dropped, consecutive elementwise operations are fused, and intermediate values are assigned to reusable buffers. Both devices execute the same list of stages.
 2. **Compilation.** The CPU backend repacks quantized weights for its integer kernels. The GPU backend uploads its own copy of the weights and builds the shaders.
-3. **Measurement.** When a program shape is seen for the first time, both devices are timed at 16 and 128 rows. Programs with the same structure, widths, and formats share one record, so the repeated layers of a model are measured once.
-4. **Splitting.** The first rows go to the GPU, in multiples of 16, and the rest to the CPU. Each device writes to its own part of the caller's output. All stages of the GPU part are sent in one submission, and only the final result is copied back.
-5. **Learning.** Every call updates the record.
+3. **Measurement.** When a program shape is seen for the first time, both devices are timed at 32 and 128 rows. Programs with the same structure, widths, and formats share one record, so the repeated layers of a model are measured once.
+4. **Splitting.** The first rows go to the GPU, in multiples of 32, and the rest to the CPU. Each device writes to its own part of the caller's output. All stages of the GPU part are sent in one submission, and only the final result is copied back.
+5. **Learning.** Every call with `Policy::Auto` refines the record, separately for each power of two in the number of rows. What a process learns stays in that process; the cache keeps only the first measurement.
 
 ### How the automatic policy decides
 
 Each device is modeled as a fixed cost plus a cost per row. Extra factors record how much each device slows down when both run, and how long it takes to start and join them.
 
-- A split is used only if it is predicted to beat the faster single device by more than 5 percent.
+- Time that involves the CPU, alone or in a split, counts 1.5 times when it is compared with the GPU alone. An integrated GPU shares its power budget with the CPU, so a split can win a single call and still slow down all the calls after it. Timing one call does not show this; [Performance](#12-performance) has a measurement. A split therefore needs devices of similar speed.
 - Small calls stay on the CPU because the fixed cost of a GPU call, about 4 ms on the test laptop, outweighs the work.
 - Options that were not chosen are measured again now and then, because a record made on a cold, idle machine misleads on a hot, busy one. This costs about 1 percent of the run time.
 - While both devices work, the CPU part leaves one thread free. With every core busy the graphics driver is not scheduled in time and the GPU part can take several times as long.
@@ -206,16 +206,18 @@ Memory per compiled program is one CPU copy plus, with a GPU, one GPU copy. On a
 | `Policy::Auto` | Picks the CPU, the GPU, or a split from the measurements |
 | `Policy::Cpu` | CPU only |
 | `Policy::Gpu` | GPU only; returns an error instead of falling back |
-| `Policy::Split(share)` | Gives that share of the rows to the GPU, rounded down to a multiple of 16 |
+| `Policy::Split(share)` | Gives that share of the rows to the GPU, rounded down to a multiple of 32 |
 
-`Precision` selects the arithmetic of the CPU backend. The GPU always computes in `f32`.
+`Precision` selects the arithmetic for quantized weights on both devices. Products with `Format::F32` weights always use `f32`.
 
-| Precision | CPU arithmetic for quantized weights | Relative error allowed by the tests |
+| Precision | Arithmetic for quantized weights | Relative error allowed by the tests |
 | --- | --- | --- |
 | `Fast` (default) | Activations rounded to 8 bits per block of 256, then integer products | 2e-2 for one product |
 | `Exact` | `f32` activations | 3e-6 |
 
-With `Fast`, rows computed by the CPU carry more error than rows computed by the GPU. This is the usual trade of quantized CPU inference. Use `Exact` when both devices must agree closely, and expect the CPU to be three to four times slower.
+With `Fast`, both devices round the activations by the same rule, so a row has nearly the same value wherever it is computed. A rare activation that lies exactly between two integers can round differently, because the devices divide with different last bits. The rounding itself is the usual trade of quantized inference. `Exact` avoids it and is several times slower on the CPU.
+
+There is one exception. If the GPU has no fast integer dot product, or its integer kernels fail the self test, the GPU computes in `f32` even with `Fast`. Its rows are then more accurate than those of the CPU. `ProbeReport::integer` tells you which case applies.
 
 **For reproducible output, avoid `Policy::Auto`.** It moves the boundary between the devices from call to call, and the two devices round differently. A single device or a fixed `Policy::Split` gives the same result every time on the same machine. A share of the rows is not a fixed number of rows: the boundary changes with the length of the call.
 
@@ -223,7 +225,7 @@ With `Fast`, rows computed by the CPU carry more error than rows computed by the
 
 Some drivers terminate the process while a device is being created. No Rust error handling can catch that. Others run a shader without an error and return wrong numbers. Both happened on the laptop used to develop this library. The engine therefore tests a backend in a child process before opening it.
 
-1. The child opens the device, runs every kind of shader, and compares the results with the CPU.
+1. The child opens the device, runs every kind of shader, and compares the results with the CPU. It then times the integer kernels against the `f32` kernels and keeps the integer ones only if they are correct and faster.
 2. If it dies, hangs, or gets a wrong answer, the backend is skipped. The engine tries the next one and finally settles for the CPU.
 3. The verdict is stored with the adapter name and driver version. A new driver is tested again. A failure is tested again after seven days.
 4. A marker file exists while your process opens the device. If the process dies at that point, the next run finds the marker and avoids the backend.
@@ -295,6 +297,7 @@ Environment variables:
 | --- | --- |
 | `ACE_CACHE_DIR` | Where to keep probe verdicts and measurements; delete the contents to start over |
 | `ACE_SIMD` | `avx2` or `portable` selects a lower CPU kernel, for testing |
+| `ACE_GPU_INTEGER` | `0` or `1` turns the integer GPU kernels off or on without timing them; applies when the probe runs, not to stored verdicts |
 | `ACE_ALLOW_SOFTWARE` | `1` accepts a software GPU, for testing without hardware |
 
 ## 11. Bringing your own kernel
@@ -338,20 +341,24 @@ Measured on 2026-12-26 with an Intel Core i7-1195G7 (4 cores, 8 threads), its Ir
 
 ### One program, devices interleaved
 
-Medians in milliseconds. Weights are random but have the shapes and format (Q4_K) of Qwen3-4B. The gain compares `Auto` with the faster single device.
+Medians in milliseconds. Weights are random but have the shapes and format (Q4_K) of Qwen3-4B. Values differ by up to 30 percent between runs because the processor changes its clock with temperature.
 
-| Program | Rows | CPU | GPU | Auto | Rows on the GPU | Gain |
+| Program | Rows | CPU | GPU | Best split | Auto | Rows on the GPU with Auto |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2560 to 1024 product | 128 | 1.03 | 4.96 | 1.10 | 0 | 0.94 |
-| 2560 to 9728 product | 512 | 48.5 | 53.7 | 29.5 | 208 | 1.65 |
-| Gated feed-forward | 128 | 38.6 | 36.3 | 24.8 | 48 | 1.47 |
-| Gated feed-forward | 512 | 166.0 | 159.6 | 98.5 | 240 | 1.62 |
+| 2560 to 1024 product | 128 | 1.18 | 4.05 | 3.59 | 1.16 | 0 |
+| 2560 to 9728 product | 512 | 40.4 | 24.3 | 18.5 | 24.9 | 288 |
+| Gated feed-forward | 128 | 32.9 | 16.5 | 14.6 | 16.1 | 128 |
+| Gated feed-forward | 512 | 144.6 | 79.1 | 56.6 | 72.6 | 384 |
 
-The first row is a case where a split cannot win. The engine kept it on the CPU; the difference to `CPU` is noise of about 0.1 ms.
+### Why the best split is not chosen
 
-### Sustained load
+The table above lets the machine rest between heavy calls. Running each option without pause for 5 seconds, in forward and then reverse order, gives a different winner for the 512-row feed-forward:
 
-A laptop slows down as it heats up. Running each option without pause for 5 seconds, in forward and then reverse order, the 512-row feed-forward took 173 ms on the CPU, 144 ms on the GPU, and 109 ms with `Auto`: a gain of 1.32.
+| | CPU | GPU | Split, 70 percent on the GPU | Auto |
+| --- | ---: | ---: | ---: | ---: |
+| Mean, ms | 156 | 53 | 60 | 55 |
+
+The CPU and the integrated GPU share one power budget. Under sustained load the power that the CPU uses in a split is missing on the GPU. Inside a language model, choosing the split that looked best call by call made the whole prompt 16 percent slower than using the GPU alone. With the current rule the difference is about 5 percent, part of which is the cost of re-measuring.
 
 ### Inside a language model
 
@@ -359,17 +366,28 @@ The prompt-processing products of [rust_ai_serving_engine](https://github.com/ar
 
 | Model and prompt | Baseline, time to first token | With ACE | Speedup |
 | --- | ---: | ---: | ---: |
-| Qwen3-4B Q4_K_M, 512 tokens | 10.69 s, 13.17 s | 7.57 s, 8.31 s | 1.50 |
-| Qwen3-4B Q4_K_M, 128 tokens | 3.07 s, 2.64 s | 2.14 s, 1.93 s | 1.40 |
-| Qwen3-1.7B Q4_K_M, 512 tokens | 4.02 s | 2.96 s | 1.36 |
+| Qwen3-4B Q4_K_M, 512 tokens | 12.62 s, 12.46 s | 6.50 s, 7.36 s | 1.81 |
+| Qwen3-4B Q4_K_M, 128 tokens | 2.79 s, 2.31 s | 1.85 s, 2.08 s | 1.30 |
+| Qwen3-1.7B Q4_K_M, 512 tokens | 3.94 s, 4.53 s | 2.78 s, 2.83 s | 1.51 |
 
-The first four generated tokens were the same in every run. Generation speed after the first token does not improve, because it processes one row at a time and is limited by memory bandwidth. The published serving engine does not use ACE yet.
+These runs follow each other closely, so the machine is hot. On a cooler machine the first row was 10.0 s to 10.8 s and 5.3 s to 5.9 s. Generation speed after the first token does not improve, because it processes one row at a time and is limited by memory bandwidth. The published serving engine does not use ACE yet.
+
+### Compared with other engines
+
+**On this laptop, OpenVINO on the GPU is at least twice as fast as ACE.** The table shows prompt processing of 512 tokens with the same model files, in tokens per second. llama.cpp is the official build b13714.
+
+| Engine | Devices | Qwen3-4B | Qwen3-1.7B |
+| --- | --- | ---: | ---: |
+| llama.cpp | CPU, 8 threads | 59 | 144 |
+| rust_ai_serving_engine with ACE 0.1.0 | CPU and GPU | 65 | 173 |
+| rust_ai_serving_engine with ACE 0.2.0 | CPU and GPU | 70 to 97 | 181 to 184 |
+| llama.cpp with its OpenVINO backend | GPU | 202 to 221 | 550 |
+
+The OpenVINO result is not bought with accuracy: its perplexity on a 3,000-token text equals that of the llama.cpp CPU build (8.616 and 8.617). About a third of the remaining time with ACE is spent outside it, mostly on attention, which the serving engine computes on the CPU. If prompt speed on Intel graphics is all you need, use OpenVINO today.
 
 ### What was not measured
 
-- Other engines on the same GPU, such as llama.cpp or OpenVINO. If one of them is faster on the GPU alone, its kernels are better than the ones here.
 - Discrete GPUs, other integrated GPUs, and energy use.
-- `Precision::Exact` gains nothing from a split on this laptop. Its CPU kernel is about three times slower than the GPU, and `Auto` chooses the GPU alone.
 
 ### Benchmark
 
@@ -425,9 +443,20 @@ Test in release mode too. Shader optimization is enabled only there, and during 
 | Variable for tests | Effect |
 | --- | --- |
 | `ACE_REQUIRE_GPU=1` | Fail instead of skipping when no GPU is usable |
+| `ACE_GPU_INTEGER=0`, `=1` | Test the `f32` kernels or the integer kernels, whichever is faster here |
 | `ACE_ALLOW_SOFTWARE=1` | Accept a software GPU such as Mesa's llvmpipe |
 
-The correctness tests compare every format and operation with double-precision references that do not share code with the engine. The probe tests start children that crash, hang, and answer nonsense. `unsafe` code is denied except in the CPU vector kernels, which are tested against portable code.
+The correctness tests compare every format and operation with double-precision references that do not share code with the engine. The probe tests start children that crash, hang, and answer nonsense. `unsafe` code is denied except in the CPU backend, where the vector kernels are tested against portable code, and in the one call that hands a precompiled shader to the driver.
+
+### Changing a shader
+
+[shaders.rs](src/backend/gpu/shaders.rs) generates every shader as WGSL. The DirectX versions in [dxil](src/backend/gpu/dxil) are looked up by a fingerprint of that text, so a changed shader no longer finds its old translation, and a test fails to remind you. To translate again, download the [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler/releases) and run:
+
+```bash
+ACE_DXC=/path/to/dxc.exe cargo test --lib bake -- --ignored
+```
+
+If a change can alter speed or results, also raise `REVISION` in [mod.rs](src/backend/gpu/mod.rs). It discards the verdicts and measurements that users have stored.
 
 ## 15. Repository layout
 
@@ -443,6 +472,7 @@ The correctness tests compare every format and operation with double-precision r
 | [src/store.rs](src/store.rs) | Cache files |
 | [src/backend/cpu](src/backend/cpu) | Integer and `f32` kernels, elementwise operations |
 | [src/backend/gpu](src/backend/gpu) | Shader generation and `wgpu` execution |
+| [src/backend/gpu/dxil](src/backend/gpu/dxil) | Precompiled DirectX shaders and the test that builds them |
 | [src/bin/ace-probe.rs](src/bin/ace-probe.rs) | Diagnostic program and probe child |
 | [examples](examples) | Quick start, custom region, benchmark |
 | [tests](tests) | Correctness and fault injection |

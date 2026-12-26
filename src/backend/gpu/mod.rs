@@ -1,8 +1,9 @@
 //! wgpu 실행기. 묶음 전체를 명령 제출 한 번으로 실행하고 마지막 결과만 되돌린다.
 
+mod dxil;
 mod shaders;
 
-use super::cpu::check_shape;
+use super::cpu::{Precision, check_shape};
 use crate::error::{Error, Result};
 use crate::program::{Leaf, Op, Plan, Source};
 use crate::region::{Region, Timing};
@@ -14,18 +15,21 @@ use std::time::{Duration, Instant};
 use wgpu::BufferUsages as Usage;
 
 /// 함께 계산하는 행 수. 분할 경계도 이 배수에 맞춘다.
-pub(crate) const TILE: usize = 16;
+pub(crate) const TILE: usize = crate::cost::STEP;
+const _: () = assert!(TILE == shaders::INTEGER_ROWS);
 /// 한 번에 제출하는 행 수의 상한. 드라이버의 응답 시간 제한을 넘지 않게 한다.
 const MAX_ROWS: usize = 1024;
 
 /// 셰이더나 버퍼 배치가 바뀌면 올린다. 저장한 탐침 결과와 프로파일이 무효가 된다.
-pub(crate) const REVISION: u32 = 1;
+pub(crate) const REVISION: u32 = 2;
 
 /// 열린 GPU. 여러 묶음이 중간 버퍼를 함께 쓰므로 한 번에 하나만 실행한다.
 pub(crate) struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
+    /// [`Precision::Fast`]를 8비트 정수 커널로 계산할지. 아니면 FP32 커널을 쓴다.
+    pub integer: bool,
     timeout: Duration,
     lost: Arc<Mutex<Option<String>>>,
     pipelines: Mutex<HashMap<String, Arc<wgpu::ComputePipeline>>>,
@@ -50,6 +54,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) fn adapter(backend: wgpu::Backends, software: bool) -> Result<wgpu::Adapter> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     desc.backends = backend;
+    // 간접 실행은 쓰지 않는다. 이 검증을 켜 두면 파이프라인을 만들 때마다 간접 실행용 객체도 만드는데,
+    // 드라이버에 따라 한 번에 1초가 걸린다(Intel 30.0.100.9836에서 확인).
+    desc.flags
+        .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
     let instance = wgpu::Instance::new(desc);
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -67,9 +75,16 @@ pub(crate) fn adapter(backend: wgpu::Backends, software: bool) -> Result<wgpu::A
 }
 
 impl Gpu {
-    pub fn open(adapter: &wgpu::Adapter, timeout: Duration) -> Result<Arc<Self>> {
+    pub fn open(adapter: &wgpu::Adapter, timeout: Duration, integer: bool) -> Result<Arc<Self>> {
+        // 미리 번역한 셰이더는 DirectX용뿐이다.
+        let extra = if adapter.get_info().backend == wgpu::Backend::Dx12 {
+            wgpu::Features::PASSTHROUGH_SHADERS & adapter.features()
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ace"),
+            required_features: extra,
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -86,6 +101,7 @@ impl Gpu {
         }));
         Ok(Arc::new(Self {
             info: adapter.get_info(),
+            integer,
             device,
             queue,
             timeout,
@@ -113,18 +129,132 @@ impl Gpu {
         if let Some(p) = cache.get(&source) {
             return p.clone();
         }
-        let module = self
-            .device
+        let pipeline = self
+            .precompiled(&source)
+            .and_then(Result::ok)
+            .unwrap_or_else(|| self.compute(&self.translate(&source), None));
+        cache.entry(source).or_insert(Arc::new(pipeline)).clone()
+    }
+
+    /// 8비트 정수 행렬 곱. 이 장치가 받아들이지 않으면 장치를 버리지 않고 오류만 돌려준다.
+    fn integer_matmul(&self, format: Format) -> Result<Arc<wgpu::ComputePipeline>> {
+        let source = shaders::integer_matmul(format);
+        let mut cache = lock(&self.pipelines);
+        if let Some(p) = cache.get(&source) {
+            return Ok(p.clone());
+        }
+        let pipeline = match self.precompiled(&source) {
+            Some(result) => result?,
+            // FXC는 바이트 내적을 여러 명령으로 풀어 쓴다. 그럴 바에는 FP32 커널이 낫다.
+            None if self.info.backend == wgpu::Backend::Dx12 => {
+                return Err(Error::Unsupported(
+                    "the device does not accept precompiled shaders".into(),
+                ));
+            }
+            None => self.guarded(|| self.compute(&self.translate(&source), None))?,
+        };
+        Ok(cache.entry(source).or_insert(Arc::new(pipeline)).clone())
+    }
+
+    fn translate(&self, source: &str) -> wgpu::ShaderModule {
+        self.device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: None,
-                source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
-            });
-        let pipeline = self
-            .device
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+    }
+
+    /// 미리 번역한 셰이더로 만든다. 이 원본이나 이 백엔드에 맞는 것이 없으면 `None`이다.
+    #[allow(unsafe_code)]
+    fn precompiled(&self, source: &str) -> Option<Result<wgpu::ComputePipeline>> {
+        let accepted = self.info.backend == wgpu::Backend::Dx12
+            && self
+                .device
+                .features()
+                .contains(wgpu::Features::PASSTHROUGH_SHADERS);
+        let dxil = accepted.then(|| dxil::find(source)).flatten()?;
+        // 번역한 셰이더에서는 wgpu가 배치를 알아낼 수 없다. 우리 셰이더는 언제나 읽는 버퍼, 쓰는 버퍼,
+        // 파라미터 순서로 적는다.
+        let count = |text: &str| source.matches(text).count() as u32;
+        let read = count("var<storage, read>");
+        let storage = read + count("var<storage, read_write>");
+        let entries: Vec<_> = (0..=storage)
+            .map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: if binding == storage {
+                        wgpu::BufferBindingType::Uniform
+                    } else {
+                        wgpu::BufferBindingType::Storage {
+                            read_only: binding < read,
+                        }
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            })
+            .collect();
+        Some(self.guarded(|| {
+            let entry = wgpu::PassthroughShaderEntryPoint {
+                name: "main".into(),
+                // Metal에서만 쓰는 값이다.
+                workgroup_size: (0, 0, 0),
+            };
+            // SAFETY: `source`를 번역한 것이고 바인딩도 `source`에서 셌다. 표가 원본과 어긋나지 않는지는 `dxil`의
+            // 시험이, 이 장치에서 옳은 답을 내는지는 탐침이 확인한다.
+            let module = unsafe {
+                self.device.create_shader_module_passthrough(
+                    wgpu::ShaderModuleDescriptorPassthrough {
+                        entry_points: vec![entry].into(),
+                        dxil: Some(dxil.into()),
+                        ..Default::default()
+                    },
+                )
+            };
+            let group = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: None,
+                    entries: &entries,
+                });
+            let layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(&group)],
+                    immediate_size: 0,
+                });
+            self.compute(&module, Some(&layout))
+        }))
+    }
+
+    /// 셰이더를 만들다 난 오류를 장치의 고장으로 기록하지 않고 돌려준다.
+    fn guarded(
+        &self,
+        make: impl FnOnce() -> wgpu::ComputePipeline,
+    ) -> Result<wgpu::ComputePipeline> {
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipeline = make();
+        let errors = [validation, internal].map(|scope| pollster::block_on(scope.pop()));
+        match errors.into_iter().flatten().next() {
+            Some(e) => Err(Error::Unsupported(format!("shader: {e}"))),
+            None => Ok(pipeline),
+        }
+    }
+
+    fn compute(
+        &self,
+        module: &wgpu::ShaderModule,
+        layout: Option<&wgpu::PipelineLayout>,
+    ) -> wgpu::ComputePipeline {
+        self.device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: None,
-                layout: None,
-                module: &module,
+                layout,
+                module,
                 entry_point: Some("main"),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     // 셰이더가 공유 메모리를 읽기 전에 모두 쓴다.
@@ -132,8 +262,7 @@ impl Gpu {
                     ..Default::default()
                 },
                 cache: None,
-            });
-        cache.entry(source).or_insert(Arc::new(pipeline)).clone()
+            })
     }
 
     fn buffer(&self, size: u64, usage: Usage) -> wgpu::Buffer {
@@ -204,6 +333,8 @@ enum Bound {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     MatMul,
+    Quantize,
+    IntegerMatMul,
     Elements,
     Norm,
 }
@@ -212,7 +343,7 @@ pub(crate) struct GpuRegion {
     gpu: Arc<Gpu>,
     plan: Plan,
     steps: Vec<Step>,
-    /// 자리마다 필요한 폭. 끝의 두 자리는 전치한 입력과 출력이다.
+    /// 자리마다 필요한 폭. 계획이 정한 자리 뒤에 전치한 입력과 출력, 양자화한 입력이 온다.
     slots: Vec<usize>,
     bindings: Mutex<(u64, Vec<wgpu::BindGroup>)>,
     bytes: usize,
@@ -223,7 +354,12 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl GpuRegion {
     /// 가중치를 올리고 셰이더를 컴파일한다. `budget`은 이 장치의 가중치 총량 상한이다.
-    pub fn new(gpu: &Arc<Gpu>, mut plan: Plan, budget: usize) -> Result<Self> {
+    pub fn new(
+        gpu: &Arc<Gpu>,
+        mut plan: Plan,
+        precision: Precision,
+        budget: usize,
+    ) -> Result<Self> {
         gpu.check()?;
         let weights = std::mem::take(&mut plan.weights);
         let bytes: usize = weights.iter().map(|w| padded_blocks(w) * 4).sum();
@@ -248,6 +384,18 @@ impl GpuRegion {
         slots.push(region.plan.input_width);
         let output = slots.len();
         slots.push(region.plan.output_width);
+        let integer =
+            |w: &Weight| gpu.integer && precision == Precision::Fast && w.format != Format::F32;
+        // 8비트 값은 네 개가 낱말 하나에 들어간다.
+        let quantized = slots.len();
+        if let Some(k) = weights
+            .iter()
+            .filter(|w| integer(w))
+            .map(|w| w.inputs)
+            .max()
+        {
+            slots.extend([k / 4, k / 256 * shaders::SIDE]);
+        }
 
         let limits = gpu.device.limits();
         let widest = slots.iter().max().copied().unwrap_or(1) * 4;
@@ -276,9 +424,34 @@ impl GpuRegion {
             Kind::Elements,
             region.plan.input_width,
         )];
+        // 지금 양자화해 둔 값. 같은 입력을 쓰는 행렬 곱이 이어지면 다시 만들지 않는다.
+        let mut held = None;
         for stage in &region.plan.stages {
             let target = Bound::Slot(stage.slot.unwrap_or(output));
-            steps.push(match &stage.op {
+            let step = match &stage.op {
+                Op::MatMul { src, weight } if integer(&weights[*weight]) => {
+                    let w = &weights[*weight];
+                    if held.replace(*src) != Some(*src) {
+                        let bound = vec![
+                            source(*src),
+                            Bound::Slot(quantized),
+                            Bound::Slot(quantized + 1),
+                        ];
+                        let text = shaders::quantize();
+                        steps.push(Step::new(gpu, text, bound, Kind::Quantize, w.inputs));
+                    }
+                    let bound = vec![
+                        Bound::Owned(buffers[*weight].clone()),
+                        Bound::Slot(quantized),
+                        Bound::Slot(quantized + 1),
+                        target,
+                    ];
+                    let pipeline = gpu.integer_matmul(w.format)?;
+                    Step {
+                        k: w.inputs,
+                        ..Step::with(gpu, pipeline, bound, Kind::IntegerMatMul, stage.width)
+                    }
+                }
                 Op::MatMul { src, weight } => {
                     let w = &weights[*weight];
                     let bound = vec![Bound::Owned(buffers[*weight].clone()), source(*src), target];
@@ -320,7 +493,12 @@ impl GpuRegion {
                         stage.width,
                     )
                 }
-            });
+            };
+            steps.push(step);
+            // 자리는 다시 쓰인다. 덮어쓴 값의 양자화는 낡은 것이다.
+            if stage.slot.is_some() && held == stage.slot.map(Source::Slot) {
+                held = None;
+            }
         }
         steps.push(Step::new(
             gpu,
@@ -444,6 +622,16 @@ impl GpuRegion {
                         (quads / 4) as u32,
                         1,
                     ),
+                    Kind::Quantize => {
+                        let blocks = step.k / 256 * quads;
+                        let groups = blocks.div_ceil(shaders::QUANTIZE_THREADS);
+                        pass.dispatch_workgroups(groups as u32, 1, 1)
+                    }
+                    Kind::IntegerMatMul => pass.dispatch_workgroups(
+                        (quads * 4 / shaders::INTEGER_ROWS) as u32,
+                        step.n.div_ceil(shaders::INTEGER_OUTPUTS) as u32,
+                        1,
+                    ),
                     Kind::Norm => pass.dispatch_workgroups(quads as u32, 1, 1),
                     Kind::Elements => {
                         let groups = (step.n * quads).div_ceil(shaders::MAP_THREADS);
@@ -466,7 +654,8 @@ impl GpuRegion {
         });
         let submitted = Instant::now();
         gpu.wait(index)?;
-        if !matches!(receive.try_recv(), Ok(Ok(()))) {
+        // 가중치를 올리던 다른 스레드가 이 신호를 넘겨받아 아직 전하는 중일 수 있다.
+        if !matches!(receive.recv_timeout(gpu.timeout), Ok(Ok(()))) {
             return Err(gpu.fail("the result buffer could not be mapped".into()));
         }
         let finished = Instant::now();
@@ -520,8 +709,18 @@ impl Region for GpuRegion {
 
 impl Step {
     fn new(gpu: &Gpu, source: String, buffers: Vec<Bound>, kind: Kind, n: usize) -> Self {
+        Self::with(gpu, gpu.pipeline(source), buffers, kind, n)
+    }
+
+    fn with(
+        gpu: &Gpu,
+        pipeline: Arc<wgpu::ComputePipeline>,
+        buffers: Vec<Bound>,
+        kind: Kind,
+        n: usize,
+    ) -> Self {
         Self {
-            pipeline: gpu.pipeline(source),
+            pipeline,
             buffers,
             params: gpu.buffer(32, Usage::UNIFORM | Usage::COPY_DST),
             kind,

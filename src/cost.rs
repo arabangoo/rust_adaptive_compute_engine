@@ -1,13 +1,23 @@
 //! 장치별 시간을 `고정 비용 + 행당 비용`으로 보고 나눌 행 수를 고른다.
 
+use std::collections::BTreeMap;
+
 /// 나누는 단위. GPU 타일과 같다.
-pub(crate) const STEP: usize = 16;
-/// 나눠서 이만큼은 빨라야 채택한다. 예측 오차와 측정 잡음을 넘기 위한 여유다.
-const MARGIN: f64 = 0.95;
+pub(crate) const STEP: usize = 32;
+/// CPU를 쓰는 방식의 시간에 곱해 비교하는 값.
+///
+/// 내장 GPU는 CPU와 전력을 나눠 쓴다. CPU를 쓰면 이번 호출이 빨라져도 이어지는 GPU 호출과 호출 사이의 다른 코드가
+/// 느려지는데, 호출 하나의 시간으로는 이것이 보이지 않는다. 언어 모델에서 호출마다 25% 빨라 보이는 분할만 골랐는데도
+/// 전체는 GPU만 쓸 때보다 16% 느렸다. 두 장치의 속도가 비슷하면 이 값을 곱해도 나누는 쪽이 이긴다.
+const CPU_COST: f64 = 1.5;
+/// CPU 단독보다 이만큼은 빨라야 나눈다. 예측 오차와 측정 잡음을 넘기 위한 여유다.
+const MARGIN: f64 = 1.05;
 /// 새 관측을 섞는 비율.
 const BLEND: f64 = 0.25;
 /// 고르지 않은 방식을 다시 재는 데 쓰는 시간의 상한.
 const EXPLORE: f64 = 0.01;
+/// 다시 재는 일의 최소 비용. 예상 시간이 비슷해도 공짜로 보지 않는다. 이보다 잦으면 재는 일이 부담이 된다.
+const LEAST_LOSS: f64 = 0.25;
 /// 같은 방식을 다시 재기까지 최소한 이만큼은 실행한다.
 const REST: u64 = 8;
 /// 모을 수 있는 예산. 예상 시간이 고른 계획의 다섯 배를 넘는 방식은 다시 재지 않는다.
@@ -107,14 +117,17 @@ impl Profile {
         ]
     }
 
+    /// 방식마다 숨은 비용까지 더한 시간.
+    fn costs(options: &[Option<Choice>; 3]) -> [f64; 3] {
+        let weights = [CPU_COST, 1.0, CPU_COST * MARGIN];
+        std::array::from_fn(|i| options[i].map_or(f64::INFINITY, |c| c.predicted * weights[i]))
+    }
+
     fn best(options: &[Option<Choice>; 3]) -> usize {
-        let time = |i: usize| options[i].map_or(f64::INFINITY, |c| c.predicted);
-        let single = usize::from(time(1) < time(0));
-        if time(2) < time(single) * MARGIN {
-            2
-        } else {
-            single
-        }
+        let costs = Self::costs(options);
+        (0..3)
+            .min_by(|&a, &b| costs[a].total_cmp(&costs[b]))
+            .expect("there are three options")
     }
 
     pub fn choose(&self, rows: usize) -> Choice {
@@ -244,10 +257,15 @@ impl Planner {
         self.runs += 1;
         self.credit = (self.credit + EXPLORE).min(CREDIT);
         self.last[best] = self.runs;
+        let costs = Profile::costs(&options);
         let stale = (0..3)
             .filter(|&i| self.runs - self.last[i] >= REST)
             .filter_map(|i| Some((i, options[i]?)))
-            .map(|(i, o)| (i, o, (o.predicted / chosen.predicted - 1.0).max(0.0)))
+            .map(|(i, o)| {
+                let slower = o.predicted / chosen.predicted;
+                let loss = slower.max(costs[i] / costs[best]) - 1.0;
+                (i, o, loss.max(LEAST_LOSS))
+            })
             .filter(|&(_, _, loss)| loss <= self.credit)
             .min_by_key(|&(i, _, _)| self.last[i]);
         let Some((i, option, loss)) = stale else {
@@ -256,6 +274,45 @@ impl Planner {
         self.last[i] = self.runs;
         self.credit -= loss;
         option.gpu_rows
+    }
+}
+
+/// 행 수의 자릿수마다 따로 배우는 계획.
+///
+/// 짧은 호출은 고정 비용이, 긴 호출은 행당 비용이 시간을 정한다. 하나로 배우면 짧은 호출의 결과가 긴 호출의 예측을
+/// 바꾼다. 모두 처음 잰 값에서 출발한다.
+#[derive(Debug)]
+pub(crate) struct Sizes {
+    measured: Profile,
+    planners: BTreeMap<u32, Planner>,
+}
+
+impl Sizes {
+    pub fn new(measured: Profile) -> Self {
+        Self {
+            measured,
+            planners: BTreeMap::new(),
+        }
+    }
+
+    fn planner(&mut self, rows: usize) -> &mut Planner {
+        self.planners
+            .entry(rows.max(1).ilog2())
+            .or_insert_with(|| Planner::new(self.measured))
+    }
+
+    /// 지금까지 배운 것으로 고르되, 다시 재는 일은 하지 않는다.
+    pub fn choose(&mut self, rows: usize) -> Choice {
+        self.planner(rows).profile.choose(rows)
+    }
+
+    /// 이번에 GPU에 맡길 행 수.
+    pub fn next(&mut self, rows: usize) -> usize {
+        self.planner(rows).next(rows)
+    }
+
+    pub fn observe(&mut self, s: Sample) {
+        self.planner(s.rows).profile.observe(s);
     }
 }
 
@@ -334,6 +391,17 @@ mod tests {
         assert!((c.predicted - 0.0256).abs() < 1e-9);
     }
 
+    /// GPU가 CPU의 네 배로 빠르면 나눠도 20%만 빨라진다. 전력을 생각하면 GPU만 쓰는 편이 낫고, 다시 재느라 자주
+    /// 나눠서도 안 된다.
+    #[test]
+    fn a_small_gain_is_not_worth_the_power() {
+        let truth = profile(4e-4, 0.0, 1e-4);
+        assert!(truth.options(512)[2].unwrap().predicted < truth.gpu.at(512) * 0.85);
+        assert_eq!(truth.choose(512).gpu_rows, 512);
+        let ([_, gpu, _], _) = simulate(&mut Planner::new(truth), truth, 512, 1000);
+        assert!(gpu >= 960, "{gpu}");
+    }
+
     #[test]
     fn a_split_that_loses_in_practice_is_abandoned() {
         // 함께 실행하면 둘 다 2.5배 느려지는 장비.
@@ -358,6 +426,23 @@ mod tests {
         simulate(&mut planner, truth, 512, 300);
         let ([cpu, ..], _) = simulate(&mut planner, truth, 512, 100);
         assert!(cpu >= 85, "{cpu}");
+    }
+
+    #[test]
+    fn short_calls_do_not_change_the_plan_for_long_ones() {
+        let mut sizes = Sizes::new(profile(1e-4, 0.0, 1e-4));
+        let before = sizes.choose(512);
+        for _ in 0..50 {
+            sizes.observe(Sample {
+                rows: 32,
+                gpu_rows: 32,
+                cpu: 0.0,
+                gpu: 0.1,
+                elapsed: 0.1,
+            });
+        }
+        assert_eq!(sizes.choose(512), before);
+        assert_eq!(sizes.choose(32).gpu_rows, 0);
     }
 
     #[test]

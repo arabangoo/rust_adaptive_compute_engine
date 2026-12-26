@@ -1,6 +1,6 @@
 [package]
 name = "rust_adaptive_compute_engine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -22,6 +22,10 @@ half = { version = "2.4", default-features = false, features = ["std"] }
 wgpu = { version = "30", optional = true, default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan"] }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", optional = true }
+
+[dev-dependencies]
+# 정수 셰이더를 DXIL로 미리 번역할 때만 쓴다(`src/backend/gpu/dxil`).
+naga = { version = "30", features = ["wgsl-in", "hlsl-out"] }
 
 [[bin]]
 name = "ace-probe"

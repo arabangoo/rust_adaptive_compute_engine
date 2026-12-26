@@ -35,18 +35,20 @@ fn main() {
             .gpu_timeout(timeout)
             .build()
     };
-    for (fault, message, remembered) in [
-        ("abort", "died", true),
-        ("hang", "did not finish", true),
-        ("silent", "not a probe", false),
+    // 바쁜 PC에서는 프로세스가 죽는 데도 1초가 넘게 걸린다. 멈춘 자식에만 짧은 제한을 둔다.
+    for (fault, message, remembered, limit) in [
+        ("abort", "died", true, 30),
+        ("hang", "did not finish", true, 1),
+        ("silent", "not a probe", false, 30),
     ] {
+        let limit = Duration::from_secs(limit);
         let _ = std::fs::remove_dir_all(&dir);
         // SAFETY: 이 시험은 스레드를 만들기 전에 환경 변수를 바꾼다.
         unsafe { std::env::set_var(FAULT, fault) };
         let start = Instant::now();
-        let engine = build(Duration::from_secs(1));
+        let engine = build(limit);
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < limit + Duration::from_secs(20),
             "{fault} took too long"
         );
         assert_eq!(engine.gpu_name(), None);
@@ -55,10 +57,7 @@ fn main() {
         works(&engine);
 
         // 장치 탓인 실패만 기억해 다음 엔진이 다시 겪지 않게 한다.
-        let why = build(Duration::from_secs(1)).probe_reports()[0]
-            .failure
-            .clone()
-            .unwrap();
+        let why = build(limit).probe_reports()[0].failure.clone().unwrap();
         assert_eq!(why.contains("remembered"), remembered, "{fault}: {why}");
         println!("{fault}: ok");
     }

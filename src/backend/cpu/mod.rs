@@ -12,13 +12,15 @@ use crate::weight::{Format, Weight};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-/// CPU 행렬 곱의 산술.
+/// 행렬 곱의 산술.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Precision {
     /// 입력을 256개씩 8비트로 줄여 정수로 곱한다. 상대 오차는 보통 1e-2 아래다.
+    ///
+    /// GPU도 같은 산술을 쓴다. 정수 커널이 돌지 않거나 더 느린 GPU에서만 GPU 쪽이 FP32로 계산한다.
     #[default]
     Fast,
-    /// 입력을 FP32 그대로 쓴다. GPU와 같은 산술이며 느리다.
+    /// 두 장치 모두 입력을 FP32 그대로 쓴다. 느리다.
     Exact,
 }
 

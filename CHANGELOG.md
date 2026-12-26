@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 (2026-12-26)
+
+- 8-bit integer kernels for Q4_K and Q6_K on the GPU. The probe adopts them only if they pass the self test and beat the `f32` kernels.
+- `Precision::Fast` now means the same integer arithmetic on both devices. Rows computed by the GPU change slightly from 0.1.0; use `Precision::Exact` for `f32` activations.
+- Common shaders ship precompiled for DirectX 12, which makes the integer instructions available on Windows and shortens the first run
+- The GPU part of a split is a multiple of 32 rows, previously 16
+- `Policy::Auto` accounts for the power that the CPU takes away from an integrated GPU. It splits only when both devices have similar speed and otherwise prefers the GPU.
+- Measurements are refined separately for short and long calls. They are no longer written back to the cache when the engine is dropped.
+- `ProbeReport::integer` and the environment variable `ACE_GPU_INTEGER`
+- Fixed a delay of about one second per shader on some Intel drivers
+- Fixed a race that reported a working GPU as lost when one thread compiled a program while another ran a kernel
+- Fixed `Policy::Auto` trying losing options far more often than the intended 1 percent
+- Fixed the probe giving up after 20 seconds regardless of `gpu_timeout`
+- Fixed compiler warnings on ARM
+
 ## 0.1.0 (2026-12-26)
 
 First version.

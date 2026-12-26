@@ -30,7 +30,9 @@ fn main() -> Result<()> {
             "  {:?}: {} {}",
             r.backend,
             r.adapter,
-            r.failure.as_deref().unwrap_or("ok")
+            r.failure
+                .as_deref()
+                .unwrap_or(if r.integer { "ok, integer" } else { "ok, f32" })
         );
     }
     let number =
@@ -60,7 +62,7 @@ fn sustain(engine: &Engine, kind: &str, rows: usize, seconds: usize) -> Result<(
     if kernel.gpu_error().is_none() {
         policies.extend([
             ("GPU", Policy::Gpu),
-            ("split 40%", Policy::Split(0.4)),
+            ("split 70%", Policy::Split(0.7)),
             ("auto", Policy::Auto),
         ]);
     }
@@ -119,7 +121,7 @@ fn bench(engine: &Engine, kind: &str, rows: usize, repeats: usize) -> Result<()>
         println!("  CPU only: {why}");
     } else {
         policies.push(("GPU".into(), Policy::Gpu));
-        for share in [0.3f32, 0.4, 0.5, 0.6, 0.7] {
+        for share in [0.3f32, 0.5, 0.6, 0.7, 0.8, 0.9] {
             policies.push((format!("split {:.0}%", share * 100.0), Policy::Split(share)));
         }
         policies.push(("auto".into(), Policy::Auto));
