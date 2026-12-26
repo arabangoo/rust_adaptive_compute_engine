@@ -59,6 +59,8 @@ pub(crate) struct Profile {
     pub gpu_shared: f64,
     /// 두 장치를 시작하고 끝을 맞추는 데 드는 시간.
     pub join: f64,
+    /// 행이 서로 의존해 나눌 수 없는 묶음. 파일에는 남기지 않는다.
+    pub whole: bool,
 }
 
 /// 고른 계획과 예측 시간(초).
@@ -87,6 +89,7 @@ impl Profile {
             cpu_shared: 1.15,
             gpu_shared: 1.15,
             join: 2e-4,
+            whole: false,
         }
     }
 
@@ -103,7 +106,8 @@ impl Profile {
                 gpu_rows: g,
                 predicted: self.split(rows, g),
             })
-            .min_by(|a, b| a.predicted.total_cmp(&b.predicted));
+            .min_by(|a, b| a.predicted.total_cmp(&b.predicted))
+            .filter(|_| !self.whole);
         [
             Some(Choice {
                 gpu_rows: 0,
@@ -186,6 +190,7 @@ impl Profile {
             cpu_shared,
             gpu_shared,
             join,
+            whole: _,
         } = self;
         [
             cpu.fixed,
@@ -221,6 +226,7 @@ impl Profile {
             cpu_shared,
             gpu_shared,
             join,
+            whole: false,
         })
     }
 }
@@ -400,6 +406,20 @@ mod tests {
         assert_eq!(truth.choose(512).gpu_rows, 512);
         let ([_, gpu, _], _) = simulate(&mut Planner::new(truth), truth, 512, 1000);
         assert!(gpu >= 960, "{gpu}");
+    }
+
+    /// 행이 서로 의존하는 묶음은 두 장치의 속도가 같아도 나누지 않는다.
+    #[test]
+    fn dependent_rows_are_never_split() {
+        let truth = Profile {
+            whole: true,
+            ..profile(1e-4, 5e-3, 1e-4)
+        };
+        let mut planner = Planner::new(truth);
+        for rows in [1, 32, 512] {
+            let ([.., split], _) = simulate(&mut planner, truth, rows, 2000);
+            assert_eq!(split, 0);
+        }
     }
 
     #[test]

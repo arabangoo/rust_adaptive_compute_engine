@@ -57,7 +57,7 @@ pub fn map<'a>(
 
 /// 정확도 약 2ulp인 지수 함수. 반복문이 벡터 명령으로 바뀌도록 분기 없이 쓴다.
 #[inline(always)]
-fn exp(x: f32) -> f32 {
+pub(super) fn exp(x: f32) -> f32 {
     // 1.5 * 2^23을 더했다 빼면 가장 가까운 정수가 가수 아래쪽에 남는다.
     const ROUND: f32 = 12_582_912.0;
     let x = x.clamp(-87.0, 88.0);

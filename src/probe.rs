@@ -6,8 +6,9 @@
 use crate::backend::cpu::{CpuRegion, Precision};
 use crate::backend::gpu::{Gpu, GpuRegion, REVISION, adapter};
 use crate::error::{Error, Result};
-use crate::program::{Binary, Program, ProgramBuilder, Unary};
-use crate::region::Region;
+use crate::program::{Attention, Binary, Program, ProgramBuilder, Unary};
+use crate::region::{Region, Stateful};
+use crate::sequence::Sequence;
 use crate::store;
 use crate::weight::{Format, Weight};
 use std::collections::BTreeMap;
@@ -214,6 +215,18 @@ fn self_test(gpu: &Arc<Gpu>, precision: Precision) -> Result<()> {
     let d = b.matmul(h, &weight(Format::Q4K, 768, 512)?)?;
     let out = b.binary(Binary::Add, d, x)?;
     programs.push((b.finish(out)?, 33));
+    let mut b = ProgramBuilder::new(256);
+    let x = b.input();
+    let q = b.matmul(x, &weight(Format::F32, 256, 512)?)?;
+    let q = b.grouped_rms_norm(q, 4, 1e-6)?;
+    let kv = b.matmul(x, &weight(Format::F32, 256, 256)?)?;
+    let shape = Attention {
+        heads: 4,
+        kv_heads: 2,
+        rotary_base: Some(10_000.0),
+    };
+    let out = b.attention(q, kv, kv, shape)?;
+    programs.push((b.finish(out)?, 190));
 
     for (i, (program, rows)) in programs.iter().enumerate() {
         let x: Vec<f32> = (0..rows * program.input_width())
@@ -221,8 +234,17 @@ fn self_test(gpu: &Arc<Gpu>, precision: Precision) -> Result<()> {
             .collect();
         let mut want = vec![0.0; rows * program.output_width()];
         let mut got = want.clone();
-        CpuRegion::new(program.lower(), precision).run(&x, &mut want)?;
-        GpuRegion::new(gpu, program.lower(), precision, usize::MAX)?.run(&x, &mut got)?;
+        // 어텐션은 이어서 부를 때 다른 경로를 지난다. 홀수 자리에서 한 번 끊는다.
+        let first = rows / 4 * 2 + 1;
+        let (iw, ow) = (program.input_width(), program.output_width());
+        let cpu = CpuRegion::new(program.lower(), precision);
+        let gpu = GpuRegion::new(gpu, program.lower(), precision, usize::MAX)?;
+        for (region, out) in [(&cpu as &dyn Stateful, &mut want), (&gpu, &mut got)] {
+            let mut memories = Sequence::new(0, &program.lower().memories).memories;
+            let (a, b) = out.split_at_mut(first * ow);
+            region.advance(&x[..first * iw], a, &mut memories, 0)?;
+            region.advance(&x[first * iw..], b, &mut memories, first)?;
+        }
         let (mut error, mut size) = (0f64, 0f64);
         for (a, b) in got.iter().zip(&want) {
             error += f64::from(a - b).powi(2);

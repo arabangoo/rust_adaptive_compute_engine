@@ -1,8 +1,9 @@
 //! 이 PC에서 CPU, GPU, 분할, 자동 선택의 시간을 비교한다.
 //!
 //! ```text
-//! cargo run --release --example bench                    # 언어 모델 크기의 묶음 셋
+//! cargo run --release --example bench                    # 언어 모델 크기의 묶음들
 //! cargo run --release --example bench -- ffn 512 15      # 종류, 행 수, 반복 횟수
+//! cargo run --release --example bench -- layer 512 9     # 어텐션까지 든 트랜스포머 층 하나
 //! cargo run --release --example bench -- ffn 512 15 exact
 //! cargo run --release --example bench -- ffn 512 6 sustained  # 방식마다 6초씩 계속 실행
 //! ```
@@ -39,12 +40,20 @@ fn main() -> Result<()> {
         |i: usize, default: usize| args.get(i).and_then(|a| a.parse().ok()).unwrap_or(default);
     let sustained = args.iter().any(|a| a == "sustained");
     match args.first().map(String::as_str) {
-        Some(kind @ ("key" | "gate" | "ffn")) if sustained => {
+        Some(kind @ ("key" | "gate" | "ffn" | "layer")) if sustained => {
             sustain(&engine, kind, number(1, 512), number(2, 6))
         }
-        Some(kind @ ("key" | "gate" | "ffn")) => bench(&engine, kind, number(1, 512), number(2, 9)),
+        Some(kind @ ("key" | "gate" | "ffn" | "layer")) => {
+            bench(&engine, kind, number(1, 512), number(2, 9))
+        }
         _ => {
-            for (kind, rows) in [("key", 128), ("gate", 512), ("ffn", 128), ("ffn", 512)] {
+            for (kind, rows) in [
+                ("key", 128),
+                ("gate", 512),
+                ("ffn", 128),
+                ("ffn", 512),
+                ("layer", 512),
+            ] {
                 bench(&engine, kind, rows, 7)?;
             }
             Ok(())
@@ -60,11 +69,11 @@ fn sustain(engine: &Engine, kind: &str, rows: usize, seconds: usize) -> Result<(
     let mut output = vec![0.0; rows * program.output_width()];
     let mut policies = vec![("CPU", Policy::Cpu)];
     if kernel.gpu_error().is_none() {
-        policies.extend([
-            ("GPU", Policy::Gpu),
-            ("split 70%", Policy::Split(0.7)),
-            ("auto", Policy::Auto),
-        ]);
+        policies.push(("GPU", Policy::Gpu));
+        if kind != "layer" {
+            policies.push(("split 70%", Policy::Split(0.7)));
+        }
+        policies.push(("auto", Policy::Auto));
     }
     println!("\n{kind}, {rows} rows, {seconds} s per block, mean ms per call");
     // 뒤로 갈수록 뜨거워지는 치우침을 없애려고 순서를 뒤집어 한 번 더 잰다.
@@ -73,7 +82,7 @@ fn sustain(engine: &Engine, kind: &str, rows: usize, seconds: usize) -> Result<(
     for &i in forward.iter().chain(forward.iter().rev()) {
         let (start, mut calls) = (Instant::now(), 0);
         while start.elapsed().as_secs_f64() < seconds as f64 {
-            kernel.run_with(policies[i].1, &input, &mut output)?;
+            call(&kernel, kind, policies[i].1, &input, &mut output)?;
             calls += 1;
         }
         blocks[i].push(start.elapsed().as_secs_f64() * 1e3 / f64::from(calls));
@@ -89,16 +98,60 @@ fn sustain(engine: &Engine, kind: &str, rows: usize, seconds: usize) -> Result<(
     Ok(())
 }
 
+/// 층은 부를 때마다 빈 시퀀스에서 시작한다. 프롬프트를 처음 읽는 것과 같다.
+fn call(
+    kernel: &Kernel,
+    kind: &str,
+    policy: Policy,
+    input: &[f32],
+    output: &mut [f32],
+) -> Result<Report> {
+    if kind == "layer" {
+        kernel.extend_with(policy, &mut kernel.sequence(), input, output)
+    } else {
+        kernel.run_with(policy, input, output)
+    }
+}
+
 fn program(kind: &str) -> Result<Program> {
     match kind {
         "key" => Program::matmul(&weight(2560, 1024)),
         "gate" => Program::matmul(&weight(2560, 9728)),
+        "layer" => layer(),
         _ => Program::gated_ffn(
             &weight(2560, 9728),
             &weight(2560, 9728),
             &weight(9728, 2560),
         ),
     }
+}
+
+/// Qwen3-4B의 층 하나: 정규화, 회전 위치 부호를 쓰는 어텐션, 게이트가 있는 피드포워드.
+fn layer() -> Result<Program> {
+    let shape = Attention {
+        heads: 32,
+        kv_heads: 8,
+        rotary_base: Some(1e6),
+    };
+    let mut b = ProgramBuilder::new(2560);
+    let x = b.input();
+    let n = b.rms_norm(x, 1e-6)?;
+    let q = b.matmul(n, &weight(2560, 4096))?;
+    let k = b.matmul(n, &weight(2560, 1024))?;
+    let v = b.matmul(n, &weight(2560, 1024))?;
+    let q = b.grouped_rms_norm(q, shape.heads, 1e-6)?;
+    let k = b.grouped_rms_norm(k, shape.kv_heads, 1e-6)?;
+    let a = b.attention(q, k, v, shape)?;
+    let a = b.matmul(a, &weight(4096, 2560))?;
+    let x = b.binary(Binary::Add, x, a)?;
+    let n = b.rms_norm(x, 1e-6)?;
+    let gate = b.matmul(n, &weight(2560, 9728))?;
+    let gate = b.unary(Unary::Silu, gate)?;
+    let up = b.matmul(n, &weight(2560, 9728))?;
+    let hidden = b.binary(Binary::Mul, gate, up)?;
+    let down = b.matmul(hidden, &weight(9728, 2560))?;
+    let out = b.binary(Binary::Add, x, down)?;
+    b.finish(out)
 }
 
 fn input(len: usize) -> Vec<f32> {
@@ -121,7 +174,13 @@ fn bench(engine: &Engine, kind: &str, rows: usize, repeats: usize) -> Result<()>
         println!("  CPU only: {why}");
     } else {
         policies.push(("GPU".into(), Policy::Gpu));
-        for share in [0.3f32, 0.5, 0.6, 0.7, 0.8, 0.9] {
+        // 어텐션의 행은 앞의 행에 의존하므로 나눌 수 없다.
+        let shares: &[f32] = if kind == "layer" {
+            &[]
+        } else {
+            &[0.3, 0.5, 0.6, 0.7, 0.8, 0.9]
+        };
+        for &share in shares {
             policies.push((format!("split {:.0}%", share * 100.0), Policy::Split(share)));
         }
         policies.push(("auto".into(), Policy::Auto));
@@ -139,7 +198,8 @@ fn bench(engine: &Engine, kind: &str, rows: usize, repeats: usize) -> Result<()>
             order.swap(i, (seed >> 16) % (i + 1));
         }
         for &i in &order {
-            let report = kernel.run_with(policies[i].1, &input, &mut output)?;
+            let policy = policies[i].1;
+            let report = call(&kernel, kind, policy, &input, &mut output)?;
             if round > 0 {
                 times[i].push(report.elapsed.as_secs_f64() * 1e3);
             }

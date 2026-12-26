@@ -1,19 +1,19 @@
 # rust_adaptive_compute_engine
 
-A Rust library that runs one computation on the CPU and the GPU at the same time, and uses a single device when splitting would be slower. It is also called ACE, the Adaptive Compute Engine.
+A Rust library that runs one computation on the CPU, the GPU, or both at the same time, whichever is fastest on the current machine. It is also called ACE, the Adaptive Compute Engine.
 
-You describe what happens to one row of data: matrix products, normalization, and elementwise functions. The engine compiles that description for both devices, measures them on the current machine, and divides the rows of each call between them. If no GPU is usable, the same program runs on the CPU.
+You describe what happens to one row of data: matrix products, normalization, elementwise functions, and attention to earlier rows. The engine compiles that description for both devices, measures them, and decides for each call which device gets which rows. If no GPU is usable, the same program runs on the CPU.
 
 | Property | Current source tree |
 | --- | --- |
-| Package version | `0.2.0`, alpha; see [CHANGELOG.md](CHANGELOG.md) |
+| Package version | `0.3.0`, alpha; see [CHANGELOG.md](CHANGELOG.md) |
 | Rust | Edition 2024, Rust 1.89 or later |
 | Default dependencies | `rayon`, `half`, and, through the `gpu` feature, `wgpu` 30, `pollster`, `bytemuck` |
 | GPU access | DirectX 12, Vulkan, or Metal through `wgpu`; no vendor toolkit |
 | Published package | None yet; depend on the Git repository |
 | License | Apache-2.0 |
 
-On the laptop used for development, a language model reads a 512-token prompt 1.8 times as fast with this library as with optimized CPU kernels. Its GPU is two to three times as fast as its CPU, and there the engine mostly picks the GPU alone; splitting pays off when the two have similar speed. [Performance](#12-performance) has the conditions, a faster alternative for Intel graphics, and the cases that do not gain.
+On the laptop used for development, a language model reads a 512-token prompt 3.2 times as fast with this library as with optimized CPU kernels. The GPU of that laptop is two to three times as fast as its CPU, so the engine mostly picks the GPU alone for long calls and the CPU for short ones; splitting pays off when the two have similar speed. [Performance](#12-performance) has the conditions, a faster alternative for Intel graphics, and the cases that do not gain.
 
 ## Research foundations
 
@@ -50,6 +50,7 @@ These references motivate the design. They do not certify results on other hardw
 ## 1. Capabilities and scope
 
 - Compile a chain of row-wise operations once and run it on the CPU, the GPU, or both.
+- Run whole transformer layers, including causal attention with a key and value cache, on either device. The cache can move between devices from one call to the next.
 - Multiply by `f32`, Q4_K, and Q6_K weights. The quantized layouts match GGUF files byte for byte.
 - Decide per call how many rows each device gets, from times measured on this machine, and keep adjusting as the machine heats up or gets busy.
 - Test each GPU backend in a separate process first, so that a driver that crashes or computes wrong answers is found before your process touches it.
@@ -58,11 +59,11 @@ These references motivate the design. They do not certify results on other hardw
 
 | Good fit | Poor fit |
 | --- | --- |
-| Work where each output row depends on one input row: dense layers, activations, projections, feature transforms | Work that mixes rows: attention scores, sorting, prefix sums |
-| Dozens of rows or more per call | One row per call, such as token-by-token text generation |
+| Work where each output row depends on one input row: dense layers, activations, projections, feature transforms | Work that mixes rows in other ways than causal attention: sorting, prefix sums, bidirectional attention |
+| Transformer layers that read many positions at once, such as a prompt | Speeding up one row per call, such as token-by-token text generation; it works, on the CPU, at CPU speed |
 | CPU and GPU of comparable speed, typically an integrated GPU | A GPU many times faster than the CPU; the engine will mostly pick the GPU alone |
 
-The gain of a split cannot exceed `1 + slower speed / faster speed`: 2 for equal devices, 1.2 when one is five times faster.
+Programs with attention use one device per call. For all others, the gain of a split cannot exceed `1 + slower speed / faster speed`: 2 for equal devices, 1.2 when one is five times faster.
 
 The library does not read model files, tokenize text, or generate tokens. It is the compute layer such a program calls.
 
@@ -120,7 +121,7 @@ No compiler flags are needed. CPU kernels for AVX-512 and AVX2 are chosen at run
 1. **Lowering.** Unused operations are dropped, consecutive elementwise operations are fused, and intermediate values are assigned to reusable buffers. Both devices execute the same list of stages.
 2. **Compilation.** The CPU backend repacks quantized weights for its integer kernels. The GPU backend uploads its own copy of the weights and builds the shaders.
 3. **Measurement.** When a program shape is seen for the first time, both devices are timed at 32 and 128 rows. Programs with the same structure, widths, and formats share one record, so the repeated layers of a model are measured once.
-4. **Splitting.** The first rows go to the GPU, in multiples of 32, and the rest to the CPU. Each device writes to its own part of the caller's output. All stages of the GPU part are sent in one submission, and only the final result is copied back.
+4. **Choosing.** A program without attention can be split: the first rows go to the GPU, in multiples of 32, and the rest to the CPU. Each device writes to its own part of the caller's output. All stages of the GPU part are sent in one submission, and only the final result is copied back. A program with [attention](#attention-and-sequences) goes to one device as a whole, because its rows depend on each other.
 5. **Learning.** Every call with `Policy::Auto` refines the record, separately for each power of two in the number of rows. What a process learns stays in that process; the cache keeps only the first measurement.
 
 ### How the automatic policy decides
@@ -134,7 +135,7 @@ Each device is modeled as a fixed cost plus a cost per row. Extra factors record
 
 ### Why programs matter
 
-Splitting each matrix product separately pays the fixed GPU cost every time and moves every intermediate result between devices. Put as much row-wise work as you can into one program. For a gated feed-forward block, that means one program with three products instead of three programs.
+Splitting each matrix product separately pays the fixed GPU cost every time and moves every intermediate result between devices. Put as much row-wise work as you can into one program. For a gated feed-forward block, that means one program with three products instead of three programs. For a transformer, it means one program per layer. Several layers in one program save little more and take longer to compile.
 
 ## 5. Describing a program
 
@@ -146,6 +147,8 @@ Splitting each matrix product separately pays the fixed GPU cost every time and 
 | `constant(values)` | A vector shared by all rows, for biases and per-channel gains |
 | `matmul(x, &weight)` | Matrix product with a [weight](#6-weights) |
 | `rms_norm(x, eps)` | `x / sqrt(mean(x²) + eps)`; multiply by a constant to add a learned gain |
+| `grouped_rms_norm(x, groups, eps)` | The same for each of `groups` equal parts of the row, such as attention heads |
+| `attention(q, k, v, shape)` | Causal attention to this row and all earlier rows of the [sequence](#attention-and-sequences) |
 | `unary(op, x)` | `Silu`, `GeluTanh`, `Relu`, `Sigmoid`, `Tanh`, `Exp`, `Abs`, `Square`, `Scale(c)`, `Offset(c)` |
 | `binary(op, a, b)` | `Add`, `Sub`, `Mul`, `Min`, `Max` on values of equal width |
 | `finish(output)` | The `Program` |
@@ -175,6 +178,45 @@ fn block(gain: Vec<f32>, gate: &Weight, up: &Weight, down: &Weight) -> Result<Pr
 }
 ```
 
+### Attention and sequences
+
+Attention is the one operation that looks at other rows. Each row is a position, and it sees itself and the positions before it. The keys and values of earlier positions live in a `Sequence`, which the caller creates and passes to every call:
+
+```rust
+use rust_adaptive_compute_engine::*;
+
+let engine = Engine::builder().cpu_only().cache_dir(None).build();
+let square = Weight::from_f32(16, 16, &[0.01; 256])?;
+let mut b = ProgramBuilder::new(16);
+let x = b.input();
+let q = b.matmul(x, &square)?;
+let k = b.matmul(x, &square)?;
+let v = b.matmul(x, &square)?;
+let shape = Attention { heads: 2, kv_heads: 2, rotary_base: Some(10_000.0) };
+let y = b.attention(q, k, v, shape)?;
+let y = b.binary(Binary::Add, x, y)?;
+let kernel = engine.compile(&b.finish(y)?)?;
+
+let mut sequence = kernel.sequence();
+let mut out = vec![0.0; 40 * 16];
+kernel.extend(&mut sequence, &[0.5; 40 * 16], &mut out)?; // 40 positions at once
+kernel.extend(&mut sequence, &[0.2; 16], &mut out[..16])?; // then one more
+assert_eq!(sequence.len(), 41);
+
+let mut branch = sequence.clone(); // shares the stored values until one side changes
+branch.truncate(40); // forget the last position
+# Ok::<(), Error>(())
+```
+
+- `heads` is the number of query heads. `kv_heads` must divide it; the query heads share the key heads evenly. Scores are scaled by the square root of the head width.
+- `rotary_base` turns on rotary position embedding. Element `i` of a head is paired with element `i + width / 2`, the layout of Qwen and of Llama weights in Hugging Face format. Llama weights in GGUF files are reordered for a different pairing and do not fit.
+- Keys and values are stored as 16-bit floats. `Sequence::bytes` tells how much memory they take. A GPU keeps a copy of the same size.
+- The original is always in main memory. After each GPU call the new entries are copied back, so the next call can use the other device, and a GPU failure loses nothing.
+- Results do not depend on how the positions are divided into calls, apart from the rounding differences between [devices](#7-policies-precision-and-reproducibility).
+- The CPU accepts any even head width. The GPU needs a multiple of 8, at most 128; other programs run on the CPU and `kernel.gpu_error()` says why.
+
+[examples/bench.rs](examples/bench.rs) builds a complete transformer layer.
+
 ## 6. Weights
 
 A `Weight` holds the coefficients of a matrix product. The `inputs` coefficients of one output are contiguous, which is the order GGUF tensors use.
@@ -199,14 +241,14 @@ Memory per compiled program is one CPU copy plus, with a GPU, one GPU copy. On a
 
 ## 7. Policies, precision, and reproducibility
 
-`kernel.run` uses `Policy::Auto`. `kernel.run_with` takes any policy.
+`kernel.run` and `kernel.extend` use `Policy::Auto`. `kernel.run_with` and `kernel.extend_with` take a policy.
 
 | Policy | Behavior |
 | --- | --- |
 | `Policy::Auto` | Picks the CPU, the GPU, or a split from the measurements |
 | `Policy::Cpu` | CPU only |
 | `Policy::Gpu` | GPU only; returns an error instead of falling back |
-| `Policy::Split(share)` | Gives that share of the rows to the GPU, rounded down to a multiple of 32 |
+| `Policy::Split(share)` | Gives that share of the rows to the GPU, rounded down to a multiple of 32; an error for programs with attention |
 
 `Precision` selects the arithmetic for quantized weights on both devices. Products with `Format::F32` weights always use `f32`.
 
@@ -219,7 +261,7 @@ With `Fast`, both devices round the activations by the same rule, so a row has n
 
 There is one exception. If the GPU has no fast integer dot product, or its integer kernels fail the self test, the GPU computes in `f32` even with `Fast`. Its rows are then more accurate than those of the CPU. `ProbeReport::integer` tells you which case applies.
 
-**For reproducible output, avoid `Policy::Auto`.** It moves the boundary between the devices from call to call, and the two devices round differently. A single device or a fixed `Policy::Split` gives the same result every time on the same machine. A share of the rows is not a fixed number of rows: the boundary changes with the length of the call.
+**For reproducible output, avoid `Policy::Auto`.** It moves work between the devices from call to call, and the two round differently. A single device or a fixed `Policy::Split` gives the same result every time on the same machine. A share of the rows is not a fixed number of rows: the boundary changes with the length of the call.
 
 ## 8. Opening a GPU safely
 
@@ -250,10 +292,12 @@ cargo run --release --bin ace-probe
 
 ## 9. Failures and reports
 
-`run` returns a `Report` with the number of rows, the GPU's share, the elapsed time, and an `Outcome`:
+`run` and `extend` return a `Report` with the number of rows, the GPU's share, the elapsed time, and an `Outcome`:
 
 - `Outcome::AsPlanned { cpu, gpu }` has the time each device spent. A device without rows reports zero.
 - `Outcome::Recovered { rows, cause }` means the GPU failed and the CPU recomputed its rows. The output is correct. Do not use such a call to judge GPU speed.
+
+When `extend` returns an error, the sequence is as it was before the call.
 
 After three failures in a row, `Policy::Auto` stops calling the GPU for that kernel. Waiting for the GPU has a time limit, 60 seconds unless changed with `gpu_timeout`.
 
@@ -273,7 +317,10 @@ A program that does not fit on the GPU still compiles. It runs on the CPU, and `
 | `Engine::default()`, `Engine::builder()` | Create an engine; clones share devices and records |
 | `Engine::compile(&program)` | Build a `Kernel` for both devices |
 | `Engine::gpu_name()`, `Engine::probe_reports()` | Which GPU is used, and why others are not |
-| `Kernel::run`, `Kernel::run_with` | Execute; callable from several threads |
+| `Kernel::run`, `Kernel::run_with` | Execute a program without attention; callable from several threads |
+| `Kernel::sequence()` | An empty `Sequence` for this kernel |
+| `Kernel::extend`, `Kernel::extend_with` | Execute any program on the next rows of a sequence; different sequences can run in different threads |
+| `Sequence::len`, `truncate`, `clone`, `bytes` | Inspect, shorten, or branch a sequence |
 | `Kernel::planned_gpu_rows(rows)` | What `Policy::Auto` would currently give the GPU |
 | `Kernel::gpu_error()` | Why this kernel cannot use the GPU |
 | `run_split`, `Region`, `Timing` | The splitter without the engine |
@@ -287,7 +334,7 @@ A program that does not fit on the GPU still compiles. It runs on the CPU, and `
 | `cache_dir(Option<PathBuf>)` | The user's cache directory; `None` stores nothing and tests the GPU every time |
 | `cpu_only()` | GPU enabled |
 | `backends(&[Backend])` | Windows: DirectX 12, then Vulkan. Apple systems: Metal. Others: Vulkan |
-| `gpu_memory_budget(bytes)` | Unlimited; counts weight copies, not temporary buffers |
+| `gpu_memory_budget(bytes)` | Unlimited; counts copies of weights, keys, and values, not temporary buffers |
 | `gpu_timeout(duration)` | 60 seconds, for the probe and for each submission |
 | `probe_program(path)` | See [Opening a GPU safely](#8-opening-a-gpu-safely) |
 
@@ -349,6 +396,8 @@ Medians in milliseconds. Weights are random but have the shapes and format (Q4_K
 | 2560 to 9728 product | 512 | 40.4 | 24.3 | 18.5 | 24.9 | 288 |
 | Gated feed-forward | 128 | 32.9 | 16.5 | 14.6 | 16.1 | 128 |
 | Gated feed-forward | 512 | 144.6 | 79.1 | 56.6 | 72.6 | 384 |
+| Transformer layer with attention | 512 | 251.6 | 92.8 | not possible | 93.8 | 512 |
+| Transformer layer with attention | 1 | 1.92 | 11.23 | not possible | 1.81 | 0 |
 
 ### Why the best split is not chosen
 
@@ -362,38 +411,48 @@ The CPU and the integrated GPU share one power budget. Under sustained load the 
 
 ### Inside a language model
 
-The prompt-processing products of [rust_ai_serving_engine](https://github.com/arabangoo/rust_ai_serving_engine) 0.2.0 were replaced by ACE kernels in a test copy: one program per feed-forward block, one per attention projection. The baseline is the unmodified engine on the CPU, which uses the kernels of `candle` 0.11.1. Each value is the median of three runs; two values mean the comparison was repeated in reverse order.
+In a test copy of [rust_ai_serving_engine](https://github.com/arabangoo/rust_ai_serving_engine) 0.2.0, each transformer layer became one ACE program with `Policy::Auto`. The baseline is the unmodified engine on the CPU, which uses the kernels of `candle` 0.11.1. Both ran alternately in one process, so the machine was equally warm for both. The values are medians of at least three runs, without the first one, which includes compilation.
 
 | Model and prompt | Baseline, time to first token | With ACE | Speedup |
 | --- | ---: | ---: | ---: |
-| Qwen3-4B Q4_K_M, 512 tokens | 12.62 s, 12.46 s | 6.50 s, 7.36 s | 1.81 |
-| Qwen3-4B Q4_K_M, 128 tokens | 2.79 s, 2.31 s | 1.85 s, 2.08 s | 1.30 |
-| Qwen3-1.7B Q4_K_M, 512 tokens | 3.94 s, 4.53 s | 2.78 s, 2.83 s | 1.51 |
+| Qwen3-4B Q4_K_M, 512 tokens | 10.97 s | 3.38 s | 3.2 |
+| Qwen3-4B Q4_K_M, 128 tokens | 2.59 s | 0.98 s | 2.7 |
+| Qwen3-1.7B Q4_K_M, 512 tokens | 4.44 s | 1.42 s | 3.1 |
+| Qwen3-1.7B Q4_K_M, 128 tokens | 1.04 s | 0.85 s | 1.2 |
 
-These runs follow each other closely, so the machine is hot. On a cooler machine the first row was 10.0 s to 10.8 s and 5.3 s to 5.9 s. Generation speed after the first token does not improve, because it processes one row at a time and is limited by memory bandwidth. The published serving engine does not use ACE yet.
+Compiling the layers took 1.0 s to 2.8 s. The engine chose the GPU for the prompts and the CPU for the tokens generated one at a time. Those cost about the same as before: 71 ms instead of 80 ms for the 4B model, 33 ms in both cases for the 1.7B model. The published serving engine does not use ACE yet.
+
+To check the results, both models read 1,650 tokens of English text, 33 at a time, and the output after each step was compared with the baseline. The loss is the mean negative log probability of the token that really follows, over 50 positions; lower is better.
+
+| Model | Loss, baseline | Loss, ACE on the CPU | Loss, ACE on the GPU | Same top token as the baseline, CPU and GPU |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-4B | 1.876 | 1.881 | 1.887 | 50 and 49 of 50 |
+| Qwen3-1.7B | 2.160 | 2.135 | 2.144 | 50 and 47 of 50 |
 
 ### Compared with other engines
 
-**On this laptop, OpenVINO on the GPU is at least twice as fast as ACE.** The table shows prompt processing of 512 tokens with the same model files, in tokens per second. llama.cpp is the official build b13714.
+**On this laptop, OpenVINO on the GPU is still faster than ACE**, by a factor of about 1.3 to 1.5. The table shows prompt processing of 512 tokens with the same model files, in tokens per second. llama.cpp is the official build b13714.
 
 | Engine | Devices | Qwen3-4B | Qwen3-1.7B |
 | --- | --- | ---: | ---: |
 | llama.cpp | CPU, 8 threads | 59 | 144 |
 | rust_ai_serving_engine with ACE 0.1.0 | CPU and GPU | 65 | 173 |
-| rust_ai_serving_engine with ACE 0.2.0 | CPU and GPU | 70 to 97 | 181 to 184 |
+| rust_ai_serving_engine with ACE 0.2.0, attention outside ACE | CPU and GPU | 70 to 97 | 181 to 184 |
+| rust_ai_serving_engine with ACE 0.3.0, whole layers | GPU for the prompt | 151 to 168 | 352 to 360 |
 | llama.cpp with its OpenVINO backend | GPU | 202 to 221 | 550 |
 
-The OpenVINO result is not bought with accuracy: its perplexity on a 3,000-token text equals that of the llama.cpp CPU build (8.616 and 8.617). About a third of the remaining time with ACE is spent outside it, mostly on attention, which the serving engine computes on the CPU. If prompt speed on Intel graphics is all you need, use OpenVINO today.
+The OpenVINO result is not bought with accuracy: its perplexity on a 3,000-token text equals that of the llama.cpp CPU build (8.616 and 8.617). Most of the time that remains with ACE goes to the matrix products. OpenVINO needs its own runtime, and its GPU support covers Intel only; if prompt speed on Intel graphics is all you need, use it.
 
 ### What was not measured
 
-- Discrete GPUs, other integrated GPUs, and energy use.
+- Discrete GPUs, other integrated GPUs, energy use, and the speed of prompts longer than 512 tokens.
 
 ### Benchmark
 
 ```bash
 cargo run --release --example bench                          # the first table
 cargo run --release --example bench -- ffn 512 15            # program, rows, repetitions
+cargo run --release --example bench -- layer 512 9           # a transformer layer with attention
 cargo run --release --example bench -- ffn 512 6 sustained   # 6 seconds per option
 cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devices
 ```
@@ -404,7 +463,7 @@ cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devic
 | --- | --- |
 | Windows x86-64, DirectX 12 | Tested on a real GPU |
 | Linux x86-64, Vulkan | Tested with a software GPU only |
-| macOS, Metal | Never run by the authors; the CI workflow builds and tests it |
+| macOS on Apple silicon, Metal | Tested by the CI workflow on a virtualized GPU; speed never measured |
 | ARM CPUs | Work through portable code without hand-written vector kernels, so expect low CPU speed |
 | NPUs | Not supported |
 
@@ -414,7 +473,9 @@ cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devic
 - `Policy::Auto` reacts to load and temperature only through measured times, so it needs several calls to adapt.
 - Measurements belong to one machine. Do not copy the cache directory to another.
 - Rows are split between one CPU and one GPU. Several GPUs are not used together.
-- A GPU call handles at most 1024 rows per submission; longer inputs are processed in pieces.
+- A GPU call handles at most 1024 rows at a time; longer inputs are processed in pieces.
+- Attention is causal. There is no padding mask, sliding window, or batch of sequences in one call.
+- A sequence belongs to the kernel that created it and cannot be saved to a file.
 - The library is alpha. The API and the cache format can change between versions.
 
 ### Troubleshooting
@@ -425,7 +486,7 @@ cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devic
 | "no probe is available" | Call `probe_hook()` first in `main`, or pass `probe_program` |
 | "remembered; delete the probe cache to retry" | The backend failed within the last seven days; update the driver, then empty the cache directory |
 | The program seems to start twice | Expected during the probe; `probe_hook()` must run before anything with side effects |
-| `gpu_rows` is always 0 | The calls may be too small; compare `Policy::Cpu` and `Policy::Split(0.5)`, and merge operations into one program |
+| `gpu_rows` is always 0 | The calls may be too small; compare `Policy::Cpu` and `Policy::Gpu`, and merge operations into one program |
 | Output differs slightly between runs | See [reproducibility](#7-policies-precision-and-reproducibility) |
 | The first call to `compile` is slow | Shader compilation and measurement; later programs of the same shape reuse both |
 
@@ -464,13 +525,14 @@ If a change can alter speed or results, also raise `REVISION` in [mod.rs](src/ba
 | --- | --- |
 | [src/program.rs](src/program.rs) | Program builder, lowering, fusion, buffer assignment |
 | [src/weight.rs](src/weight.rs) | Weight formats and decoding |
+| [src/sequence.rs](src/sequence.rs) | Stored keys and values of attention |
 | [src/region.rs](src/region.rs) | The `Region` trait and timings |
 | [src/scheduler.rs](src/scheduler.rs) | Row split and recovery |
 | [src/cost.rs](src/cost.rs) | Time model, choice of the split, budgeted re-measurement |
 | [src/engine.rs](src/engine.rs) | Engine, kernels, policies, thread pools |
 | [src/probe.rs](src/probe.rs) | Child-process test, stored verdicts, crash markers |
 | [src/store.rs](src/store.rs) | Cache files |
-| [src/backend/cpu](src/backend/cpu) | Integer and `f32` kernels, elementwise operations |
+| [src/backend/cpu](src/backend/cpu) | Integer and `f32` kernels, elementwise operations, attention |
 | [src/backend/gpu](src/backend/gpu) | Shader generation and `wgpu` execution |
 | [src/backend/gpu/dxil](src/backend/gpu/dxil) | Precompiled DirectX shaders and the test that builds them |
 | [src/bin/ace-probe.rs](src/bin/ace-probe.rs) | Diagnostic program and probe child |

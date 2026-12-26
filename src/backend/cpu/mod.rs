@@ -1,5 +1,6 @@
 //! CPU 실행기. 가중치 묶음마다 작업을 나누고 놀고 있는 스레드가 가져간다.
 
+pub(crate) mod attention;
 mod elementwise;
 mod exact;
 mod packed;
@@ -7,7 +8,8 @@ pub(crate) mod simd;
 
 use crate::error::{Error, Result};
 use crate::program::{Op, Plan, Source};
-use crate::region::{Region, Timing};
+use crate::region::{Region, Stateful, Timing};
+use crate::sequence::Memory;
 use crate::weight::{Format, Weight};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
@@ -72,7 +74,20 @@ impl Region for CpuRegion {
     }
 
     fn run(&self, input: &[f32], output: &mut [f32]) -> Result<Timing> {
+        self.advance(input, output, &mut [], 0)
+    }
+}
+
+impl Stateful for CpuRegion {
+    fn advance(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        memories: &mut [Memory],
+        first: usize,
+    ) -> Result<Timing> {
         let start = Instant::now();
+        check_memories(&self.plan, memories)?;
         let rows = check_shape(&self.plan, input, output)?;
         if rows == 0 {
             return Ok(Timing::default());
@@ -116,8 +131,21 @@ impl Region for CpuRegion {
                         w.matmul(acts, out);
                     }
                 },
-                Op::RmsNorm { src, eps } => {
-                    elementwise::rms_norm(read(*src, stage.width), stage.width, *eps, out);
+                Op::RmsNorm { src, eps, groups } => {
+                    let x = read(*src, stage.width);
+                    elementwise::rms_norm(x, stage.width / groups, *eps, out);
+                }
+                Op::Attention {
+                    q,
+                    k,
+                    v,
+                    shape,
+                    memory,
+                } => {
+                    let memory = &mut memories[*memory];
+                    let stored = memory.shape.heads * memory.shape.dim;
+                    let read = [read(*q, stage.width), read(*k, stored), read(*v, stored)];
+                    attention::run(shape, read, first, memory, out);
                 }
                 Op::Map { leaves, code } => {
                     elementwise::map(leaves, code, stage.width, |s| read(s, stage.width), out);
@@ -136,6 +164,15 @@ impl Region for CpuRegion {
             ..Timing::default()
         })
     }
+}
+
+pub(crate) fn check_memories(plan: &Plan, memories: &[Memory]) -> Result<()> {
+    if plan.memories.len() == memories.len() {
+        return Ok(());
+    }
+    Err(Error::Unsupported(
+        "a program with attention runs with a sequence: call `Kernel::extend`".into(),
+    ))
 }
 
 pub(crate) fn check_shape(plan: &Plan, input: &[f32], output: &[f32]) -> Result<usize> {

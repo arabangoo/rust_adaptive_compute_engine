@@ -4,7 +4,7 @@ use super::{Columns, simd::dispatch};
 use crate::weight::{Weight, decode};
 use rayon::prelude::*;
 
-const OUTPUTS: usize = 4;
+pub const OUTPUTS: usize = 4;
 const ROWS: usize = 6;
 /// 한 작업이 맡는 출력 수.
 const TASK: usize = 32;
@@ -46,6 +46,30 @@ pub fn matmul(w: &Weight, x: &[f32], out: &mut [f32]) {
             }
         },
     );
+}
+
+/// 길이 `k`인 줄끼리의 내적을 모두 구해 `out`에 더한다. `out`의 줄 하나는 `x`의 줄 하나이고 간격은 `stride`다.
+///
+/// `w`에는 `count`줄이 있고, 네 줄씩 읽으므로 네 줄 경계까지 자리가 더 있어야 한다.
+pub fn products(k: usize, count: usize, w: &[f32], x: &[f32], out: &mut [f32], stride: usize) {
+    for first in (0..count).step_by(OUTPUTS) {
+        let w = &w[first * k..][..OUTPUTS * k];
+        let used = OUTPUTS.min(count - first);
+        let mut r = 0;
+        let rows = x.len() / k;
+        while r < rows {
+            let n = if r + ROWS <= rows { ROWS } else { 1 };
+            let mut acc = [[0f32; OUTPUTS]; ROWS];
+            dot(n, k, w, &x[r * k..][..n * k], &mut acc);
+            for (i, acc) in acc[..n].iter().enumerate() {
+                let line = &mut out[(r + i) * stride + first..][..used];
+                for (o, a) in line.iter_mut().zip(acc) {
+                    *o += a;
+                }
+            }
+            r += n;
+        }
+    }
 }
 
 #[allow(unsafe_code)]

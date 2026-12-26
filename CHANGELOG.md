@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 (2026-12-26)
+
+- `ProgramBuilder::attention`: causal attention with grouped key heads and rotary position embedding, on the CPU and the GPU
+- `Sequence`, `Kernel::sequence`, `Kernel::extend`, and `Kernel::extend_with` for the keys and values of earlier rows. A sequence can be cloned and truncated, and can change devices between calls.
+- `ProgramBuilder::grouped_rms_norm`
+- A long GPU program is sent in several submissions, so that a whole model in one program does not run into the time limit of the driver
+- `gpu_memory_budget` also counts keys and values
+- The probe tests attention
+- The benchmark has a transformer layer: `bench -- layer`
+
 ## 0.2.0 (2026-12-26)
 
 - 8-bit integer kernels for Q4_K and Q6_K on the GPU. The probe adopts them only if they pass the self test and beat the `f32` kernels.

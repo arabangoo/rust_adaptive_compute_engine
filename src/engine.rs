@@ -5,9 +5,10 @@ use crate::cost::{Line, Profile, STEP, Sample, Sizes};
 use crate::error::{Error, Result};
 #[cfg(feature = "gpu")]
 use crate::probe::{self, Backend, ProbeReport};
-use crate::program::Program;
-use crate::region::{Region, Timing};
+use crate::program::{MemoryShape, Program};
+use crate::region::{Region, Stateful, Timing};
 use crate::scheduler::{Outcome, run_split};
+use crate::sequence::{Memory, Sequence, next_id};
 use crate::store;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,6 +20,10 @@ use std::time::{Duration, Instant};
 const GIVE_UP: u32 = 3;
 /// 처음 보는 묶음을 재는 행 수. GPU가 빈 행을 채우지 않도록 `STEP`의 배수로 잡는다.
 const CALIBRATE: [usize; 2] = [STEP, 128];
+
+/// 처음 보는 묶음을 이만큼 쟀으면 두 번으로 그친다.
+#[cfg(feature = "gpu")]
+const PATIENCE: Duration = Duration::from_millis(500);
 
 /// 행을 어느 장치에 맡길지.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -97,7 +102,7 @@ impl EngineBuilder {
         self
     }
 
-    /// GPU에 올릴 가중치 총량의 상한. 넘는 묶음은 CPU로만 실행한다.
+    /// GPU에 올릴 가중치와 시퀀스 사본 총량의 상한. 넘으면 CPU로 실행한다.
     #[cfg(feature = "gpu")]
     pub fn gpu_memory_budget(mut self, bytes: usize) -> Self {
         self.gpu.budget = bytes;
@@ -190,6 +195,21 @@ impl Region for Pooled<'_> {
     }
 }
 
+impl Stateful for Pooled<'_> {
+    fn advance(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        memories: &mut [Memory],
+        first: usize,
+    ) -> Result<Timing> {
+        match self.1 {
+            Some(pool) => pool.install(|| self.0.advance(input, output, memories, first)),
+            None => self.0.advance(input, output, memories, first),
+        }
+    }
+}
+
 struct Inner {
     precision: Precision,
     threads: usize,
@@ -266,22 +286,26 @@ impl Engine {
     /// GPU가 있으면 가중치 사본을 올리고, 같은 구조를 처음 보면 두 장치의 속도를 잰다.
     /// GPU에 올릴 수 없는 프로그램은 CPU로만 실행하며 이유는 [`Kernel::gpu_error`]에 남는다.
     pub fn compile(&self, program: &Program) -> Result<Kernel> {
-        let cpu = CpuRegion::new(program.lower(), self.0.precision);
+        let plan = program.lower();
+        let memories = plan.memories.clone();
+        let cpu = CpuRegion::new(plan, self.0.precision);
         #[cfg(feature = "gpu")]
         let (gpu, gpu_error) = match &self.0.gpu {
             None => (None, Some(Error::Unsupported("no usable GPU".into()))),
             Some(g) => match GpuRegion::new(g, program.lower(), self.0.precision, self.0.budget) {
-                Ok(r) => (Some(Box::new(r) as Box<dyn Region>), None),
+                Ok(r) => (Some(Box::new(r) as Box<dyn Stateful>), None),
                 Err(e) => (None, Some(e)),
             },
         };
         #[cfg(not(feature = "gpu"))]
         let (gpu, gpu_error) = (
-            None::<Box<dyn Region>>,
+            None::<Box<dyn Stateful>>,
             Some(Error::Unsupported("built without the gpu feature".into())),
         );
         let mut kernel = Kernel {
             engine: self.clone(),
+            id: next_id(),
+            memories,
             cpu,
             gpu,
             gpu_error,
@@ -303,7 +327,12 @@ impl Engine {
             kernel.state = match known {
                 Some(s) => Some(s),
                 // 재다가 GPU가 실패하면 이 묶음은 CPU로만 실행한다.
-                None => match self.profile(&key, &Pooled(&kernel.cpu, &self.0.alone), &**region) {
+                None => match self.profile(
+                    &key,
+                    &Pooled(&kernel.cpu, &self.0.alone),
+                    &**region,
+                    &kernel.sequence(),
+                ) {
                     Ok(p) => Some(self.remember(key, p)),
                     Err(e) => {
                         kernel.gpu_error = Some(e);
@@ -317,13 +346,23 @@ impl Engine {
     }
 
     #[cfg(feature = "gpu")]
-    fn profile(&self, key: &str, cpu: &dyn Region, gpu: &dyn Region) -> Result<Profile> {
+    fn profile(
+        &self,
+        key: &str,
+        cpu: &dyn Stateful,
+        gpu: &dyn Stateful,
+        empty: &Sequence,
+    ) -> Result<Profile> {
         let stored = self.0.profile_file.as_deref().map(store::read);
-        if let Some(p) = stored.and_then(|s| Profile::decode(s.get(key)?)) {
-            return Ok(p);
-        }
-        // 첫 실행에는 버퍼를 만드는 시간이 섞이므로 버린다.
-        Ok(Profile::new(measure(cpu)?, measure(gpu)?))
+        let known = stored.and_then(|s| Profile::decode(s.get(key)?));
+        let profile = match known {
+            Some(p) => p,
+            None => Profile::new(measure(cpu, empty)?, measure(gpu, empty)?),
+        };
+        Ok(Profile {
+            whole: !empty.memories.is_empty(),
+            ..profile
+        })
     }
 
     #[cfg(feature = "gpu")]
@@ -339,19 +378,26 @@ impl Engine {
 }
 
 #[cfg(feature = "gpu")]
-fn measure(region: &dyn Region) -> Result<Line> {
+fn measure(region: &dyn Stateful, empty: &Sequence) -> Result<Line> {
     let mut points = [(0, 0.0); 2];
     for (point, rows) in points.iter_mut().zip(CALIBRATE).rev() {
         let input: Vec<f32> = (0..rows * region.input_width())
             .map(|i| (i % 251) as f32 / 125.0 - 1.0)
             .collect();
         let mut output = vec![0.0; rows * region.output_width()];
-        region.run(&input, &mut output)?;
         let mut best = f64::INFINITY;
-        for _ in 0..3 {
+        let begin = Instant::now();
+        for i in 0..4 {
+            let mut memories = empty.memories.clone();
             let start = Instant::now();
-            region.run(&input, &mut output)?;
-            best = best.min(start.elapsed().as_secs_f64());
+            region.advance(&input, &mut output, &mut memories, 0)?;
+            let seconds = start.elapsed().as_secs_f64();
+            // 첫 실행에는 버퍼를 만드는 시간이 섞이므로 버린다.
+            best = if i == 0 { best } else { best.min(seconds) };
+            // 모델 전체를 묶은 프로그램은 한 번에도 초 단위가 걸린다.
+            if begin.elapsed() > PATIENCE && i > 0 {
+                break;
+            }
         }
         *point = (rows, best);
     }
@@ -362,8 +408,11 @@ fn measure(region: &dyn Region) -> Result<Line> {
 pub struct Kernel {
     /// 풀과 장치가 커널보다 먼저 사라지지 않게 한다.
     engine: Engine,
+    id: u64,
+    /// 어텐션마다 필요한 저장소의 모양.
+    memories: Vec<MemoryShape>,
     cpu: CpuRegion,
-    gpu: Option<Box<dyn Region>>,
+    gpu: Option<Box<dyn Stateful>>,
     gpu_error: Option<Error>,
     state: Option<State>,
     /// 잇달아 복구한 횟수.
@@ -435,7 +484,116 @@ impl Kernel {
             ),
         };
         let elapsed = start.elapsed();
-        match &outcome {
+        self.learn(policy, rows, gpu_rows, elapsed, &outcome);
+        Ok(Report {
+            rows,
+            gpu_rows,
+            elapsed,
+            outcome,
+        })
+    }
+
+    /// 아무 행도 계산하지 않은 상태를 만든다. 이 커널의 [`Self::extend`]에만 쓸 수 있다.
+    pub fn sequence(&self) -> Sequence {
+        Sequence::new(self.id, &self.memories)
+    }
+
+    /// `sequence`에 이어지는 행들을 계산한다. 어텐션이 든 프로그램은 이렇게만 실행한다.
+    ///
+    /// 여러 번에 나눠 불러도 한 번에 부른 것과 같은 결과가 나온다. 오류가 나면 `sequence`는 부르기 전과 같다.
+    pub fn extend(
+        &self,
+        sequence: &mut Sequence,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<Report> {
+        self.extend_with(Policy::Auto, sequence, input, output)
+    }
+
+    /// [`Policy::Split`]은 쓸 수 없다. 뒤의 행이 앞의 행에 의존한다.
+    pub fn extend_with(
+        &self,
+        policy: Policy,
+        sequence: &mut Sequence,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<Report> {
+        sequence.check(self.id)?;
+        let first = sequence.len;
+        let rows = input.len() / self.cpu.input_width();
+        let missing = || {
+            let reason = self.gpu_error.clone();
+            reason.unwrap_or(Error::Unsupported("no usable GPU".into()))
+        };
+        let gpu = match policy {
+            Policy::Cpu => None,
+            Policy::Gpu => Some(self.gpu.as_ref().ok_or_else(missing)?),
+            Policy::Auto => self.gpu.as_ref().filter(|_| self.next_split(rows) > 0),
+            Policy::Split(_) => {
+                return Err(Error::Unsupported(
+                    "the rows of a sequence cannot be split between devices".into(),
+                ));
+            }
+        };
+        let start = Instant::now();
+        let memories = &mut sequence.memories[..];
+        let cpu = Pooled(&self.cpu, &self.engine.0.alone);
+        let outcome = match gpu {
+            None => Outcome::AsPlanned {
+                cpu: cpu.advance(input, output, memories, first)?,
+                gpu: Timing::default(),
+            },
+            Some(gpu) => {
+                let run = std::panic::AssertUnwindSafe(|| {
+                    gpu.advance(input, &mut *output, memories, first)
+                });
+                let result = std::panic::catch_unwind(run)
+                    .unwrap_or_else(|_| Err(Error::DeviceLost("the GPU code panicked".into())));
+                match result {
+                    Ok(gpu) => Outcome::AsPlanned {
+                        cpu: Timing::default(),
+                        gpu,
+                    },
+                    Err(cause) => {
+                        for m in memories.iter_mut() {
+                            m.forget_mirror();
+                            m.truncate(first);
+                        }
+                        // 크기가 틀린 것은 장치의 고장이 아니다.
+                        if policy == Policy::Gpu || matches!(cause, Error::Shape(_)) {
+                            return Err(cause);
+                        }
+                        cpu.advance(input, output, memories, first)?;
+                        Outcome::Recovered {
+                            rows: 0..rows,
+                            cause,
+                        }
+                    }
+                }
+            }
+        };
+        let elapsed = start.elapsed();
+        sequence.len = first + rows;
+        let gpu_rows = if gpu.is_some() { rows } else { 0 };
+        self.learn(policy, rows, gpu_rows, elapsed, &outcome);
+        Ok(Report {
+            rows,
+            gpu_rows,
+            elapsed,
+            outcome,
+        })
+    }
+
+    /// 실행 결과를 다음 선택에 반영한다.
+    fn learn(
+        &self,
+        policy: Policy,
+        rows: usize,
+        gpu_rows: usize,
+        elapsed: Duration,
+        outcome: &Outcome,
+    ) {
+        match outcome {
             Outcome::Recovered { .. } => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
             }
@@ -443,7 +601,7 @@ impl Kernel {
             Outcome::AsPlanned { .. } => {}
         }
         if let (Policy::Auto, Some(state), Outcome::AsPlanned { cpu, gpu }) =
-            (policy, &self.state, &outcome)
+            (policy, &self.state, outcome)
             && rows > 0
         {
             lock(state).observe(Sample {
@@ -454,12 +612,6 @@ impl Kernel {
                 elapsed: elapsed.as_secs_f64(),
             });
         }
-        Ok(Report {
-            rows,
-            gpu_rows,
-            elapsed,
-            outcome,
-        })
     }
 
     /// [`Policy::Auto`]가 지금 이 행 수에서 GPU에 맡길 행 수.
@@ -526,6 +678,17 @@ mod tests {
                 Err(Error::DeviceLost("injected".into()))
             }
         }
+        impl Stateful for Broken {
+            fn advance(
+                &self,
+                x: &[f32],
+                output: &mut [f32],
+                _: &mut [Memory],
+                _: usize,
+            ) -> Result<Timing> {
+                self.run(x, output)
+            }
+        }
         let engine = Engine::builder().cpu_only().cache_dir(None).build();
         let program = Program::matmul(&crate::Weight::from_f32(1, 1, &[2.0]).unwrap()).unwrap();
         let mut kernel = engine.compile(&program).unwrap();
@@ -542,6 +705,99 @@ mod tests {
             assert_eq!(out, [3.0; 64]);
         }
         assert_eq!(calls.load(Ordering::Relaxed), GIVE_UP);
+    }
+
+    /// GPU가 새 자리를 엉뚱한 값으로 채운 뒤 고장 나도 CPU가 같은 답을 낸다.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_sequence_survives_a_failing_gpu() {
+        struct Broken(CpuRegion, bool);
+        impl Region for Broken {
+            fn input_width(&self) -> usize {
+                self.0.input_width()
+            }
+            fn output_width(&self) -> usize {
+                self.0.output_width()
+            }
+            fn run(&self, _: &[f32], _: &mut [f32]) -> Result<Timing> {
+                unreachable!("programs with attention only advance")
+            }
+        }
+        impl Stateful for Broken {
+            fn advance(
+                &self,
+                x: &[f32],
+                output: &mut [f32],
+                memories: &mut [Memory],
+                first: usize,
+            ) -> Result<Timing> {
+                let wrong = vec![f32::INFINITY; x.len()];
+                self.0.advance(&wrong, output, memories, first)?;
+                assert!(!self.1, "injected");
+                Err(Error::DeviceLost("injected".into()))
+            }
+        }
+        let mut b = crate::ProgramBuilder::new(16);
+        let x = b.input();
+        let shape = crate::Attention {
+            heads: 2,
+            kv_heads: 1,
+            rotary_base: Some(1e4),
+        };
+        let half = crate::Weight::from_f32(16, 8, &[0.125; 128]).unwrap();
+        let k = b.matmul(x, &half).unwrap();
+        let out = b.attention(x, k, k, shape).unwrap();
+        let program = b.finish(out).unwrap();
+        let engine = Engine::builder()
+            .threads(2)
+            .cache_dir(None)
+            .cpu_only()
+            .build();
+        let healthy = engine.compile(&program).unwrap();
+        let input: Vec<f32> = (0..200 * 16)
+            .map(|i| (i * 37 % 101) as f32 / 50.0)
+            .collect();
+        let mut want = vec![0.0; input.len()];
+        healthy
+            .extend(&mut healthy.sequence(), &input, &mut want)
+            .unwrap();
+        for panics in [false, true] {
+            let mut kernel = engine.compile(&program).unwrap();
+            let gpu = CpuRegion::new(program.lower(), engine.0.precision);
+            kernel.gpu = Some(Box::new(Broken(gpu, panics)));
+            let line = |per_row| Line {
+                fixed: 0.0,
+                per_row,
+            };
+            let profile = Profile {
+                whole: true,
+                ..Profile::new(line(1.0), line(1e-3))
+            };
+            kernel.state = Some(Arc::new(Mutex::new(Sizes::new(profile))));
+            let mut sequence = kernel.sequence();
+            let mut out = vec![0.0; input.len()];
+            // 둘째 호출은 앞의 자리를 이어받고 덩어리 경계를 넘는다.
+            for (from, to) in [(0, 100 * 16), (100 * 16, input.len())] {
+                let r = kernel
+                    .extend(&mut sequence, &input[from..to], &mut out[from..to])
+                    .unwrap();
+                assert!(matches!(r.outcome, Outcome::Recovered { .. }));
+            }
+            assert_eq!(out, want);
+            // GPU만 쓰라고 했으면 오류를 돌려주고, 시퀀스는 부르기 전과 같다.
+            let mut rest = vec![0.0; 16];
+            let gpu_only = kernel.extend_with(Policy::Gpu, &mut sequence, &input[..16], &mut rest);
+            assert!(gpu_only.is_err());
+            assert_eq!(sequence.len(), 200);
+            let mut other = healthy.sequence();
+            healthy.extend(&mut other, &input, &mut want).unwrap();
+            let mut same = vec![0.0; 16];
+            healthy.extend(&mut other, &input[..16], &mut same).unwrap();
+            kernel
+                .extend_with(Policy::Cpu, &mut sequence, &input[..16], &mut rest)
+                .unwrap();
+            assert_eq!(rest, same);
+        }
     }
 
     #[test]

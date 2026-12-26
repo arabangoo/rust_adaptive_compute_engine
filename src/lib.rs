@@ -16,6 +16,7 @@ mod probe;
 mod program;
 mod region;
 mod scheduler;
+mod sequence;
 mod store;
 mod weight;
 
@@ -24,9 +25,10 @@ pub use engine::{Engine, EngineBuilder, Kernel, Policy, Report};
 pub use error::{Error, Result};
 #[cfg(feature = "gpu")]
 pub use probe::{Backend, ProbeReport, probe_hook};
-pub use program::{Binary, Program, ProgramBuilder, Unary, Value};
+pub use program::{Attention, Binary, Program, ProgramBuilder, Unary, Value};
 pub use region::{Region, Timing};
 pub use scheduler::{Outcome, run_split};
+pub use sequence::Sequence;
 pub use weight::{Format, Weight};
 
 /// README의 예제가 실제로 컴파일되고 도는지 시험한다.

@@ -1,4 +1,4 @@
-//! 행마다 독립인 계산을 적는 방법과, 그것을 장치가 실행할 단계로 바꾸는 과정.
+//! 계산을 적는 방법과, 그것을 장치가 실행할 단계로 바꾸는 과정. 어텐션 말고는 모두 행마다 독립이다.
 
 use crate::error::{Error, Result};
 use crate::weight::Weight;
@@ -39,17 +39,33 @@ pub enum Binary {
     Max,
 }
 
+/// 인과 어텐션의 모양. 머리 하나의 폭은 질의의 폭을 `heads`로 나눈 값이다.
+///
+/// 행 하나가 자리 하나다. 자기보다 앞선 자리와 자기 자신만 본다.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Attention {
+    /// 질의 머리 수.
+    pub heads: usize,
+    /// 키와 값의 머리 수. `heads`를 나누어떨어뜨려야 한다. 질의 머리들이 고르게 나눠 쓴다.
+    pub kv_heads: usize,
+    /// 회전 위치 부호의 밑. 머리의 앞쪽 절반과 뒤쪽 절반을 짝지어 돌린다. `None`이면 돌리지 않는다.
+    pub rotary_base: Option<f32>,
+}
+
 #[derive(Debug, Clone)]
 enum Node {
     Input,
     Constant(Arc<[f32]>),
     MatMul(usize, Weight),
-    RmsNorm(usize, f32),
+    /// 값, 엡실론, 따로 정규화할 묶음 수.
+    RmsNorm(usize, f32, usize),
+    /// 질의, 키, 값.
+    Attention([usize; 3], Attention),
     Unary(Unary, usize),
     Binary(Binary, usize, usize),
 }
 
-/// 행마다 독립인 계산. [`crate::Engine::compile`]에 넘긴다.
+/// 계산 하나. [`crate::Engine::compile`]에 넘긴다.
 #[derive(Debug, Clone)]
 pub struct Program {
     nodes: Vec<Node>,
@@ -57,7 +73,18 @@ pub struct Program {
     output: usize,
 }
 
-/// [`Program`]을 만든다. 모든 연산은 한 행의 값만 읽는다.
+impl Node {
+    /// 원소별로 합칠 수 없는 연산이 읽는 값들. 원소별 연산이면 비어 있다.
+    fn kernel_inputs(&self) -> &[usize] {
+        match self {
+            Node::MatMul(x, _) | Node::RmsNorm(x, ..) => std::slice::from_ref(x),
+            Node::Attention(x, _) => x,
+            _ => &[],
+        }
+    }
+}
+
+/// [`Program`]을 만든다. [`Self::attention`]을 뺀 모든 연산은 한 행의 값만 읽는다.
 #[derive(Debug, Clone)]
 pub struct ProgramBuilder {
     nodes: Vec<Node>,
@@ -97,8 +124,49 @@ impl ProgramBuilder {
 
     /// 행마다 `x / sqrt(mean(x^2) + eps)`. 채널별 배율은 [`Self::constant`]를 곱해 만든다.
     pub fn rms_norm(&mut self, x: Value, eps: f32) -> Result<Value> {
+        self.grouped_rms_norm(x, 1, eps)
+    }
+
+    /// 한 행을 같은 폭의 묶음으로 나눠 따로 정규화한다. 어텐션의 머리마다 정규화할 때 쓴다.
+    pub fn grouped_rms_norm(&mut self, x: Value, groups: usize, eps: f32) -> Result<Value> {
         let width = self.width(x)?;
-        Ok(self.push(Node::RmsNorm(x.0, eps), width))
+        if groups == 0 || !width.is_multiple_of(groups) {
+            return Err(Error::Shape(format!(
+                "a {width}-wide value cannot be normalized in {groups} groups"
+            )));
+        }
+        Ok(self.push(Node::RmsNorm(x.0, eps, groups), width))
+    }
+
+    /// 인과 어텐션. 키와 값을 [`crate::Sequence`]에 쌓고, 지금까지 쌓인 모든 자리를 본다.
+    ///
+    /// 결과의 폭은 질의의 폭과 같다. 키와 값은 16비트 부동소수점으로 저장한다. 이 연산이 든 프로그램은
+    /// [`crate::Kernel::extend`]로 실행하며, 행을 두 장치에 나누지 않는다.
+    pub fn attention(&mut self, q: Value, k: Value, v: Value, shape: Attention) -> Result<Value> {
+        let (qw, kw, vw) = (self.width(q)?, self.width(k)?, self.width(v)?);
+        let Attention {
+            heads, kv_heads, ..
+        } = shape;
+        let fits = heads > 0
+            && kv_heads > 0
+            && heads.is_multiple_of(kv_heads)
+            && qw.is_multiple_of(heads)
+            && (qw / heads).is_multiple_of(2)
+            && kw == qw / heads * kv_heads
+            && vw == kw;
+        if !fits {
+            return Err(Error::Shape(format!(
+                "attention with {heads} query heads and {kv_heads} key heads cannot use \
+                 {qw}-, {kw}-, and {vw}-wide queries, keys, and values"
+            )));
+        }
+        if shape
+            .rotary_base
+            .is_some_and(|b| !(b.is_finite() && b > 0.0))
+        {
+            return Err(Error::Shape("the rotary base must be positive".into()));
+        }
+        Ok(self.push(Node::Attention([q.0, k.0, v.0], shape), qw))
     }
 
     pub fn unary(&mut self, op: Unary, x: Value) -> Result<Value> {
@@ -191,7 +259,8 @@ impl Program {
                 Node::Input => 0u8.hash(&mut h),
                 Node::Constant(_) => 1u8.hash(&mut h),
                 Node::MatMul(x, w) => (2u8, x, w.format).hash(&mut h),
-                Node::RmsNorm(x, _) => (3u8, x).hash(&mut h),
+                Node::RmsNorm(x, _, groups) => (3u8, x, groups).hash(&mut h),
+                Node::Attention(x, a) => (6u8, x, a.heads, a.kv_heads).hash(&mut h),
                 Node::Unary(op, x) => {
                     let id: String = format!("{op:?}");
                     (4u8, x, id.split('(').next()).hash(&mut h)
@@ -254,6 +323,15 @@ pub(crate) enum Op {
     RmsNorm {
         src: Source,
         eps: f32,
+        groups: usize,
+    },
+    Attention {
+        q: Source,
+        k: Source,
+        v: Source,
+        shape: Attention,
+        /// `Plan::memories`의 번호.
+        memory: usize,
     },
     Map {
         leaves: Vec<Leaf>,
@@ -277,6 +355,15 @@ pub(crate) struct Plan {
     /// 자리마다 필요한 최대 폭.
     pub slots: Vec<usize>,
     pub weights: Vec<Weight>,
+    /// 어텐션마다 키와 값을 쌓는 자리의 모양.
+    pub memories: Vec<MemoryShape>,
+}
+
+/// 키와 값을 쌓는 자리의 모양.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemoryShape {
+    pub heads: usize,
+    pub dim: usize,
 }
 
 struct Lowering<'a> {
@@ -298,9 +385,11 @@ impl<'a> Lowering<'a> {
             }
             match &p.nodes[i] {
                 Node::Input | Node::Constant(_) => {}
-                Node::MatMul(x, _) | Node::RmsNorm(x, _) => {
-                    live[*x] = true;
-                    materialized[*x] = true;
+                node @ (Node::MatMul(..) | Node::RmsNorm(..) | Node::Attention(..)) => {
+                    for &x in node.kernel_inputs() {
+                        live[x] = true;
+                        materialized[x] = true;
+                    }
                     materialized[i] = true;
                 }
                 Node::Unary(_, x) => {
@@ -404,11 +493,11 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             match &self.p.nodes[i] {
-                Node::MatMul(x, _) | Node::RmsNorm(x, _) => {
+                node @ (Node::MatMul(..) | Node::RmsNorm(..) | Node::Attention(..)) => {
                     // 상수를 행렬 곱에 바로 넣으면 먼저 행마다 펼친다.
                     drafts.push(Draft {
                         node: i,
-                        reads: vec![*x],
+                        reads: node.kernel_inputs().to_vec(),
                         code: vec![],
                     });
                 }
@@ -431,6 +520,7 @@ impl<'a> Lowering<'a> {
         let mut free: Vec<usize> = vec![];
         let mut stages = vec![];
         let mut weights = vec![];
+        let mut memories = vec![];
         for (at, d) in drafts.iter().enumerate() {
             let width = self.p.widths[d.node];
             let slot = (at + 1 < drafts.len()).then(|| {
@@ -450,10 +540,24 @@ impl<'a> Lowering<'a> {
                         weight: weights.len() - 1,
                     }
                 }
-                Node::RmsNorm(x, eps) => Op::RmsNorm {
+                Node::RmsNorm(x, eps, groups) => Op::RmsNorm {
                     src: source(*x),
                     eps: *eps,
+                    groups: *groups,
                 },
+                Node::Attention([q, k, v], shape) => {
+                    memories.push(MemoryShape {
+                        heads: shape.kv_heads,
+                        dim: width / shape.heads,
+                    });
+                    Op::Attention {
+                        q: source(*q),
+                        k: source(*k),
+                        v: source(*v),
+                        shape: *shape,
+                        memory: memories.len() - 1,
+                    }
+                }
                 _ => Op::Map {
                     leaves: d
                         .reads
@@ -484,14 +588,16 @@ impl<'a> Lowering<'a> {
             stages,
             slots,
             weights,
+            memories,
         }
     }
 
     fn fed_to_kernel(&self, i: usize) -> bool {
-        self.p.nodes.iter().enumerate().any(|(at, n)| {
-            self.materialized[at]
-                && matches!(n, Node::MatMul(x, _) | Node::RmsNorm(x, _) if *x == i)
-        })
+        self.p
+            .nodes
+            .iter()
+            .enumerate()
+            .any(|(at, n)| self.materialized[at] && n.kernel_inputs().contains(&i))
     }
 }
 

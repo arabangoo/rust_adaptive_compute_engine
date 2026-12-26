@@ -10,6 +10,7 @@
 //! 동적 번호로 읽는 코드를 만들지 않는다. 그 코드도 FXC를 멈추게 한다.
 
 use crate::program::{Binary, Instr, Leaf, Unary};
+use crate::sequence::CHUNK;
 use crate::weight::Format;
 use std::fmt::Write;
 
@@ -27,6 +28,8 @@ pub const INTEGER_ROWS: usize = 32;
 pub const QUANTIZE_THREADS: usize = 64;
 /// 양자화한 입력에 딸린 값의 수. 블록마다 배율 하나와, 32개씩 더해 배율을 곱한 값 여덟이다.
 pub const SIDE: usize = 9;
+/// 어텐션에서 작업 묶음 하나가 맡는 행 수.
+pub const ATTEND_ROWS: usize = 16;
 /// 원소별 셰이더의 스레드 수.
 pub const MAP_THREADS: usize = 256;
 
@@ -421,7 +424,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l:
     )
 }
 
-/// 작업 묶음 하나가 행 네 개를 맡아 열 방향으로 더한다.
+/// 작업 묶음 하나가 행 네 개의 원소 묶음 하나를 맡아 열 방향으로 더한다. `n`은 묶음의 폭이다.
 pub fn rms_norm() -> String {
     format!(
         "{PARAMS}@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
@@ -431,8 +434,9 @@ var<workgroup> part: array<vec4<f32>, 64>;
 var<workgroup> scale: vec4<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l: u32) {{
+  let at = g.y * p.n * p.mp4 + g.x;
   var s = vec4<f32>(0.0);
-  for (var e = l; e < p.n; e += 64u) {{ let v = x[e * p.mp4 + g.x]; s += v * v; }}
+  for (var e = l; e < p.n; e += 64u) {{ let v = x[at + e * p.mp4]; s += v * v; }}
   part[l] = s;
   workgroupBarrier();
   if (l == 0u) {{
@@ -441,8 +445,156 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l:
     scale = 1.0 / sqrt(sum / f32(p.n) + p.eps);
   }}
   workgroupBarrier();
-  for (var e = l; e < p.n; e += 64u) {{ o[e * p.mp4 + g.x] = x[e * p.mp4 + g.x] * scale; }}
+  for (var e = l; e < p.n; e += 64u) {{ o[at + e * p.mp4] = x[at + e * p.mp4] * scale; }}
 }}\n"
+    )
+}
+
+/// 어텐션 셰이더의 파라미터. 다른 셰이더와 크기가 같다.
+///
+/// `m`은 새 행 수, `mp4`는 행 네 개 묶음의 수, `first`는 첫 행의 자리, `group`은 키 머리 하나를 나눠 쓰는 질의 머리
+/// 수, `half`는 머리 폭의 절반이다.
+const ATTENTION_PARAMS: &str = "struct P { m: u32, mp4: u32, first: u32, group: u32, half: u32, kv_heads: u32, scale: f32, whole: u32 }\n";
+
+/// 키를 돌려 값과 함께 저장소에 쌓는다. 배치는 [`crate::sequence::Memory`]와 같다.
+///
+/// 저장소의 낱말 하나에 16비트 값 둘이 들어간다. 스레드 하나가 이웃한 두 자리를 맡아 낱말을 혼자 쓴다.
+pub fn store() -> String {
+    format!(
+        "{ATTENTION_PARAMS}@group(0) @binding(0) var<storage, read> k: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> v: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> turn: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> memory: array<u32>;
+@group(0) @binding(4) var<uniform> p: P;
+// 가장 가까운 16비트 값으로 미리 맞춘다. `pack2x16float`는 반올림 방식이 정해져 있지 않고 DirectX에서는 버린다.
+fn pack(x: vec2<f32>) -> u32 {{
+  let u = bitcast<vec2<u32>>(x);
+  let near = (u + 0xfffu + ((u >> vec2<u32>(13u)) & vec2<u32>(1u))) & vec2<u32>(0xffffe000u);
+  return pack2x16float(bitcast<vec2<f32>>(select(near, u, (u & vec2<u32>(0x7f800000u)) == vec2<u32>(0x7f800000u))));
+}}
+fn turned(head: u32, e: u32, row: u32) -> f32 {{
+  let low = e % p.half; let q = row / 4u; let c = row % 4u;
+  let a = k[(head * 2u * p.half + low) * p.mp4 + q][c]; let b = k[(head * 2u * p.half + low + p.half) * p.mp4 + q][c];
+  let x = turn[low * p.mp4 + q][c]; let y = turn[(low + p.half) * p.mp4 + q][c];
+  return select(b * x + a * y, a * x - b * y, e < p.half);
+}}
+@compute @workgroup_size({MAP_THREADS})
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l: u32) {{
+  let i = (g.y * 65535u + g.x) * {MAP_THREADS}u + l;
+  let dim = 2u * p.half; let columns = p.kv_heads * dim;
+  let column = i % columns; let head = column / dim; let e = column % dim;
+  let base = p.first & ~1u; let end = p.first + p.m;
+  let left = base + i / columns * 2u;
+  if (left >= end) {{ return; }}
+  let at = (left / {CHUNK}u * p.kv_heads + head) * {CHUNK}u * dim;
+  // 값: 원소 하나, 자리 둘.
+  let word = at + {CHUNK}u * p.half + e * {}u + left % {CHUNK}u / 2u;
+  var pair = unpack2x16float(memory[word]);
+  if (left >= p.first) {{ let row = left - p.first; pair.x = v[column * p.mp4 + row / 4u][row % 4u]; }}
+  if (left + 1u < end) {{ let row = left + 1u - p.first; pair.y = v[column * p.mp4 + row / 4u][row % 4u]; }}
+  else {{ pair.y = 0.0; }}
+  memory[word] = pack(pair);
+  // 키: 자리 하나, 원소 둘. 두 자리의 원소 짝을 원소 번호로 빠짐없이 나눈다.
+  let position = left + (e & 1u);
+  if (position >= p.first && position < end) {{
+    let row = position - p.first; let x = e & ~1u;
+    memory[at + position % {CHUNK}u * p.half + e / 2u] = pack(vec2<f32>(turned(head, x, row), turned(head, x + 1u, row)));
+  }}
+}}\n",
+        CHUNK / 2,
+    )
+}
+
+/// 인과 어텐션. 작업 묶음 하나가 질의 머리 하나와 행 [`ATTEND_ROWS`]개를 맡는다.
+///
+/// 점수를 저장하지 않고 키 128개씩 훑으며 가중합을 쌓는다. CPU 구현과 같은 방법이다. 스레드는 점수를 구할 때
+/// 키 하나씩, 결과를 구할 때 원소 하나씩 맡는다.
+pub fn attend() -> String {
+    const Q: usize = ATTEND_ROWS / 4;
+    let each = |f: &dyn Fn(usize) -> String| (0..Q).map(f).collect::<String>();
+    // 낱말 네 개에 든 값 여덟 개를 공유 메모리의 줄 여덟 개와 곱한다.
+    let accumulate = |to: &str, table: &str| {
+        each(&|q| {
+            let terms: Vec<String> = (0..8)
+                .map(|j| {
+                    let half = ["x", "y"][j / 4];
+                    let axis = ["x", "y", "z", "w"][j % 4];
+                    format!("{table}[(i * 8u + {j}u) * {Q}u + {q}u] * {half}.{axis}")
+                })
+                .collect();
+            format!("      {to}{q} += {};\n", terms.join(" + "))
+        })
+    };
+    let unpack = "let x = vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y)); \
+                  let y = vec4<f32>(unpack2x16float(w.z), unpack2x16float(w.w));";
+    format!(
+        "{ATTENTION_PARAMS}@group(0) @binding(0) var<storage, read> queries: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> turn: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> memory: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> o: array<vec4<f32>>;
+@group(0) @binding(4) var<uniform> p: P;
+var<workgroup> t: array<vec4<f32>, {table}>;
+var<workgroup> s: array<vec4<f32>, {table}>;
+var<workgroup> peak: array<vec4<f32>, {Q}>;
+var<workgroup> total: array<vec4<f32>, {Q}>;
+var<workgroup> keep: array<vec4<f32>, {Q}>;
+const lowest = vec4<f32>(-3e38);
+@compute @workgroup_size({CHUNK})
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l: u32) {{
+  let dim = 2u * p.half; let row = g.y * {Q}u; let column = g.x * dim;
+  for (var e = l; e < dim * {Q}u; e += {CHUNK}u) {{
+    let d = e / {Q}u; let low = d % p.half; let q = row + e % {Q}u;
+    let a = queries[(column + low) * p.mp4 + q]; let b = queries[(column + low + p.half) * p.mp4 + q];
+    let x = turn[low * p.mp4 + q]; let y = turn[(low + p.half) * p.mp4 + q];
+    t[e] = select(b * x + a * y, a * x - b * y, d < p.half);
+  }}
+  if (l < {Q}u) {{ peak[l] = lowest; total[l] = vec4<f32>(0.0); }}
+{sums}  let position = p.first + g.y * {ATTEND_ROWS}u;
+  let chunks = (min(position + {ATTEND_ROWS}u, p.first + p.m) + {CHUNK}u - 1u) / {CHUNK}u;
+  workgroupBarrier();
+  for (var c = 0u; c < chunks; c++) {{
+    let key = c * {CHUNK}u + l;
+    let at = (c * p.kv_heads + g.x / p.group) * {quarter}u * dim;
+{scores}    for (var i = 0u; i < p.half / 4u; i++) {{ let w = memory[at + l * (p.half / 4u) + i]; {unpack}
+{score}    }}
+{masks}    workgroupBarrier();
+    if (l < {Q}u) {{
+      var top = peak[l];
+      for (var i = 0u; i < p.whole; i++) {{ top = max(top, s[i * {Q}u + l]); }}
+      let k = exp(max(peak[l] - top, vec4<f32>(-87.0)));
+      keep[l] = k; peak[l] = top; total[l] *= k;
+    }}
+    workgroupBarrier();
+{weights}    workgroupBarrier();
+    if (l < {Q}u) {{
+      var sum = vec4<f32>(0.0);
+      for (var i = 0u; i < p.whole; i++) {{ sum += s[i * {Q}u + l]; }}
+      total[l] += sum;
+    }}
+    if (l < dim) {{
+      let begin = at + {eighth}u * dim + l * {eighth}u;
+      for (var i = 0u; i < p.whole / 8u; i++) {{ let w = memory[begin + i]; {unpack}
+{value}      }}
+    }}
+    workgroupBarrier();
+  }}
+  if (l < dim) {{ let e = (column + l) * p.mp4 + row;{write} }}
+}}\n",
+        table = CHUNK * Q,
+        quarter = CHUNK / 4,
+        eighth = CHUNK / 8,
+        sums = each(&|q| format!("  var r{q} = vec4<f32>(0.0);\n")),
+        scores = each(&|q| format!("    var a{q} = vec4<f32>(0.0);\n")),
+        score = accumulate("a", "t"),
+        masks = each(&|q| format!(
+            "    let m{q} = vec4<u32>(position) + vec4<u32>({}u, {}u, {}u, {}u) >= vec4<u32>(key); a{q} = select(lowest, a{q} * p.scale, m{q}); s[l * {Q}u + {q}u] = a{q};\n",
+            q * 4, q * 4 + 1, q * 4 + 2, q * 4 + 3
+        )),
+        weights = each(&|q| format!(
+            "    s[l * {Q}u + {q}u] = select(vec4<f32>(0.0), exp(max(a{q} - peak[{q}u], vec4<f32>(-87.0))), m{q}); r{q} *= keep[{q}u];\n"
+        )),
+        value = accumulate("r", "s"),
+        write = each(&|q| format!(" o[e + {q}u] = r{q} / total[{q}u];")),
     )
 }
 

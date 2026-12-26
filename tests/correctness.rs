@@ -414,3 +414,287 @@ fn dequantize_row_matches_the_format_definition() {
         }
     }
 }
+
+/// 어텐션의 정답. 키와 값은 엔진처럼 16비트로 반올림한다.
+fn reference_attention(q: &[f64], k: &[f64], v: &[f64], dim: usize, a: Attention) -> Vec<f64> {
+    let narrow = |x: f64| half::f16::from_f64(x).to_f64();
+    let (qw, kw) = (a.heads * dim, a.kv_heads * dim);
+    let rows = q.len() / qw;
+    let turn = |x: &[f64], position: usize| -> Vec<f64> {
+        let Some(base) = a.rotary_base else {
+            return x.to_vec();
+        };
+        let half = dim / 2;
+        (0..dim)
+            .map(|i| {
+                let j = i % half;
+                let angle = position as f64 / f64::from(base).powf(j as f64 / half as f64);
+                let (s, c) = angle.sin_cos();
+                if i < half {
+                    x[j] * c - x[j + half] * s
+                } else {
+                    x[j + half] * c + x[j] * s
+                }
+            })
+            .collect()
+    };
+    let mut out = vec![0.0; q.len()];
+    for h in 0..a.heads {
+        let g = h * a.kv_heads / a.heads * dim;
+        let keys: Vec<Vec<f64>> = (0..rows)
+            .map(|r| {
+                let key = turn(&k[r * kw + g..][..dim], r);
+                key.into_iter().map(narrow).collect()
+            })
+            .collect();
+        for r in 0..rows {
+            let query = turn(&q[r * qw + h * dim..][..dim], r);
+            let scores: Vec<f64> = keys[..=r]
+                .iter()
+                .map(|key| {
+                    let dot: f64 = key.iter().zip(&query).map(|(a, b)| a * b).sum();
+                    dot / (dim as f64).sqrt()
+                })
+                .collect();
+            let top = scores.iter().cloned().fold(f64::MIN, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            for d in 0..dim {
+                let sum: f64 = (0..=r)
+                    .map(|t| weights[t] * narrow(v[t * kw + g + d]))
+                    .sum();
+                out[r * qw + h * dim + d] = sum / total;
+            }
+        }
+    }
+    out
+}
+
+/// 질의, 키, 값을 만드는 행렬 곱과 머리별 정규화까지 넣은 프로그램과 그 정답.
+struct AttentionCase {
+    program: Program,
+    weights: [Known; 3],
+    shape: Attention,
+    dim: usize,
+}
+
+impl AttentionCase {
+    const INPUT: usize = 48;
+
+    fn new(rng: &mut Rng, dim: usize, shape: Attention) -> Self {
+        let (qw, kw) = (shape.heads * dim, shape.kv_heads * dim);
+        let weights = [qw, kw, kw].map(|w| rng.weight(Format::F32, Self::INPUT, w));
+        let mut b = ProgramBuilder::new(Self::INPUT);
+        let x = b.input();
+        let [q, k, v] = std::array::from_fn(|i| b.matmul(x, &weights[i].weight).unwrap());
+        let q = b.grouped_rms_norm(q, shape.heads, 1e-6).unwrap();
+        // 점수가 한쪽으로 쏠리도록 질의를 키운다.
+        let q = b.unary(Unary::Scale(3.0), q).unwrap();
+        let k = b.grouped_rms_norm(k, shape.kv_heads, 1e-6).unwrap();
+        let out = b.attention(q, k, v, shape).unwrap();
+        Self {
+            program: b.finish(out).unwrap(),
+            weights,
+            shape,
+            dim,
+        }
+    }
+
+    fn want(&self, x: &[f32]) -> Vec<f64> {
+        let [mut q, mut k, v] = std::array::from_fn(|i| self.weights[i].matmul(&widen(x)));
+        for (x, gain) in [(&mut q, 3.0), (&mut k, 1.0)] {
+            for head in x.chunks_exact_mut(self.dim) {
+                let mean = head.iter().map(|v| v * v).sum::<f64>() / self.dim as f64;
+                let scale = gain / (mean + 1e-6).sqrt();
+                head.iter_mut().for_each(|v| *v *= scale);
+            }
+        }
+        reference_attention(&q, &k, &v, self.dim, self.shape)
+    }
+}
+
+const ROTARY: Attention = Attention {
+    heads: 8,
+    kv_heads: 2,
+    rotary_base: Some(10_000.0),
+};
+
+/// FP32 반올림보다 넉넉하다. 16비트로 줄일 때 경계에 걸린 원소가 1만 개에 몇 개꼴로 정답과 한 칸(약 1e-3) 갈린다.
+/// 제곱평균으로 2e-5 안팎이다.
+const ATTENTION: f64 = 1e-4;
+
+fn policies(kernel: &Kernel) -> Vec<Policy> {
+    let mut p = vec![Policy::Cpu, Policy::Auto];
+    if kernel.gpu_error().is_none() {
+        p.push(Policy::Gpu);
+    }
+    p
+}
+
+#[test]
+fn attention_matches_double_precision() {
+    let mut rng = Rng(20);
+    for (dim, shape) in [
+        (128, ROTARY),
+        (
+            64,
+            Attention {
+                heads: 3,
+                kv_heads: 3,
+                ..ROTARY
+            },
+        ),
+        (
+            40,
+            Attention {
+                heads: 4,
+                kv_heads: 1,
+                rotary_base: None,
+            },
+        ),
+    ] {
+        let case = AttentionCase::new(&mut rng, dim, shape);
+        let kernel = EXACT_ENGINE.compile(&case.program).unwrap();
+        assert_eq!(
+            kernel.gpu_error().is_none(),
+            EXACT_ENGINE.gpu_name().is_some()
+        );
+        // GPU는 1024행이 넘으면 조각으로 나눠 이어 계산한다.
+        let long = if dim == 64 { 1100 } else { 300 };
+        for rows in [1, 16, 127, 129, long] {
+            let x = rng.values(rows * AttentionCase::INPUT);
+            let want = case.want(&x);
+            for policy in policies(&kernel) {
+                let mut out = vec![f32::NAN; want.len()];
+                let mut s = kernel.sequence();
+                let r = kernel.extend_with(policy, &mut s, &x, &mut out).unwrap();
+                assert!(
+                    matches!(r.outcome, Outcome::AsPlanned { .. }),
+                    "{:?}",
+                    r.outcome
+                );
+                assert_eq!(s.len(), rows);
+                let e = relative_error(&out, &want);
+                assert!(
+                    e < ATTENTION,
+                    "{policy:?} {rows} rows, {dim}-wide heads: {e:e}"
+                );
+            }
+        }
+    }
+}
+
+/// 여러 번에 나눠, 장치를 바꿔 가며, 자르고 갈라져도 한 번에 계산한 결과와 같다.
+#[test]
+fn a_sequence_can_be_extended_truncated_and_cloned() {
+    let mut rng = Rng(21);
+    let case = AttentionCase::new(&mut rng, 128, ROTARY);
+    let kernel = EXACT_ENGINE.compile(&case.program).unwrap();
+    let (iw, ow) = (AttentionCase::INPUT, kernel.output_width());
+    let x = rng.values(420 * iw);
+    let want = case.want(&x);
+    let policies = policies(&kernel);
+    let mut turn = 0;
+    let mut extend = |s: &mut Sequence, rows: usize| {
+        let from = s.len();
+        turn += 1;
+        let policy = policies[turn % policies.len()];
+        let mut out = vec![f32::NAN; rows * ow];
+        let x = &x[from * iw..][..rows * iw];
+        kernel.extend_with(policy, s, x, &mut out).unwrap();
+        let e = relative_error(&out, &want[from * ow..][..rows * ow]);
+        assert!(e < ATTENTION, "{policy:?} rows {from}+{rows}: {e:e}");
+    };
+    // 정책의 수가 달라도 모든 조합이 나오도록 여러 번 돈다.
+    for steps in [
+        &[1, 1, 1, 60, 65, 1, 127, 3, 161][..],
+        &[300, 1, 1, 118],
+        &[33, 33, 33, 33, 33, 255],
+    ] {
+        let mut s = kernel.sequence();
+        for &rows in steps {
+            extend(&mut s, rows);
+        }
+        assert_eq!(s.len(), 420);
+        s.truncate(1000);
+        assert_eq!(s.len(), 420);
+        s.truncate(131);
+        extend(&mut s, 5);
+        extend(&mut s, 150);
+        let mut branch = s.clone();
+        s.truncate(10);
+        extend(&mut s, 77);
+        extend(&mut branch, 40);
+        assert_eq!((s.len(), branch.len()), (87, 326));
+    }
+}
+
+/// 유한하지 않은 행을 잘라 내면 흔적이 남지 않는다.
+#[test]
+fn truncation_removes_bad_rows() {
+    let mut rng = Rng(22);
+    let case = AttentionCase::new(&mut rng, 64, ROTARY);
+    let kernel = EXACT_ENGINE.compile(&case.program).unwrap();
+    let iw = AttentionCase::INPUT;
+    let x = rng.values(200 * iw);
+    let want = case.want(&x);
+    for bad_policy in policies(&kernel) {
+        for policy in policies(&kernel) {
+            let mut s = kernel.sequence();
+            let mut out = vec![0.0; 100 * kernel.output_width()];
+            kernel
+                .extend_with(bad_policy, &mut s, &x[..100 * iw], &mut out)
+                .unwrap();
+            let bad = vec![f32::NAN; 100 * iw];
+            kernel
+                .extend_with(bad_policy, &mut s, &bad, &mut out)
+                .unwrap();
+            assert!(out.iter().all(|v| v.is_nan()), "{bad_policy:?}");
+            s.truncate(100);
+            kernel
+                .extend_with(policy, &mut s, &x[100 * iw..], &mut out)
+                .unwrap();
+            let e = relative_error(&out, &want[out.len()..]);
+            assert!(e < ATTENTION, "{bad_policy:?} then {policy:?}: {e:e}");
+        }
+    }
+}
+
+#[test]
+fn misuse_of_sequences_is_an_error() {
+    let mut rng = Rng(23);
+    let case = AttentionCase::new(&mut rng, 64, ROTARY);
+    let kernel = EXACT_ENGINE.compile(&case.program).unwrap();
+    let other = EXACT_ENGINE.compile(&case.program).unwrap();
+    let x = rng.values(2 * AttentionCase::INPUT);
+    let mut out = vec![0.0; 2 * kernel.output_width()];
+    let mut s = kernel.sequence();
+    assert!(kernel.run(&x, &mut out).is_err());
+    assert!(other.extend(&mut s, &x, &mut out).is_err());
+    assert!(
+        kernel
+            .extend_with(Policy::Split(0.5), &mut s, &x, &mut out)
+            .is_err()
+    );
+    for policy in policies(&kernel) {
+        assert!(
+            kernel
+                .extend_with(policy, &mut s, &x[1..], &mut out)
+                .is_err()
+        );
+    }
+    assert!(s.is_empty());
+    assert_eq!(kernel.extend(&mut s, &[], &mut []).unwrap().rows, 0);
+
+    let mut b = ProgramBuilder::new(64);
+    let v = b.input();
+    for (heads, kv_heads) in [(3, 1), (4, 3), (0, 1), (64, 64), (8, 2)] {
+        let shape = Attention {
+            heads,
+            kv_heads,
+            rotary_base: None,
+        };
+        assert!(b.attention(v, v, v, shape).is_err(), "{shape:?}");
+    }
+    assert!(b.grouped_rms_norm(v, 3, 1e-6).is_err());
+}

@@ -49,6 +49,8 @@ mod tests {
             ("export", shaders::export()),
             ("rms_norm", shaders::rms_norm()),
             ("gated_silu", gate),
+            ("store", shaders::store()),
+            ("attend", shaders::attend()),
             ("quantize", shaders::quantize()),
             ("matmul_f32", shaders::matmul(Format::F32)),
             ("matmul_q4k", shaders::matmul(Format::Q4K)),
