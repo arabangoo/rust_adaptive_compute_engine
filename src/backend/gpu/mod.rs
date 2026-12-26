@@ -1,0 +1,593 @@
+//! wgpu 실행기. 묶음 전체를 명령 제출 한 번으로 실행하고 마지막 결과만 되돌린다.
+
+mod shaders;
+
+use super::cpu::check_shape;
+use crate::error::{Error, Result};
+use crate::program::{Leaf, Op, Plan, Source};
+use crate::region::{Region, Timing};
+use crate::weight::{Format, Weight};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use wgpu::BufferUsages as Usage;
+
+/// 함께 계산하는 행 수. 분할 경계도 이 배수에 맞춘다.
+pub(crate) const TILE: usize = 16;
+/// 한 번에 제출하는 행 수의 상한. 드라이버의 응답 시간 제한을 넘지 않게 한다.
+const MAX_ROWS: usize = 1024;
+
+/// 셰이더나 버퍼 배치가 바뀌면 올린다. 저장한 탐침 결과와 프로파일이 무효가 된다.
+pub(crate) const REVISION: u32 = 1;
+
+/// 열린 GPU. 여러 묶음이 중간 버퍼를 함께 쓰므로 한 번에 하나만 실행한다.
+pub(crate) struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pub info: wgpu::AdapterInfo,
+    timeout: Duration,
+    lost: Arc<Mutex<Option<String>>>,
+    pipelines: Mutex<HashMap<String, Arc<wgpu::ComputePipeline>>>,
+    arena: Mutex<Arena>,
+    pub used_bytes: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Arena {
+    slots: Vec<wgpu::Buffer>,
+    input: Option<wgpu::Buffer>,
+    output: Option<wgpu::Buffer>,
+    staging: Option<wgpu::Buffer>,
+    /// 버퍼를 새로 만들 때마다 늘어난다. 묶음이 가진 연결 정보가 낡았는지 알려 준다.
+    generation: u64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn adapter(backend: wgpu::Backends, software: bool) -> Result<wgpu::Adapter> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = backend;
+    let instance = wgpu::Instance::new(desc);
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: software,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| Error::Unsupported(format!("no adapter for {backend:?}: {e}")))?;
+    if !software && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        return Err(Error::Unsupported(
+            "only a software rasterizer is available".into(),
+        ));
+    }
+    Ok(adapter)
+}
+
+impl Gpu {
+    pub fn open(adapter: &wgpu::Adapter, timeout: Duration) -> Result<Arc<Self>> {
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ace"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .map_err(|e| Error::Unsupported(format!("device creation failed: {e}")))?;
+        let lost = Arc::new(Mutex::new(None));
+        let sink = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            lock(&sink).get_or_insert(format!("{reason:?} {message}"));
+        });
+        // 처리하지 않은 오류의 기본 동작은 패닉이다. 기록해 두고 실행 결과로 돌려준다.
+        let sink = lost.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            lock(&sink).get_or_insert(e.to_string());
+        }));
+        Ok(Arc::new(Self {
+            info: adapter.get_info(),
+            device,
+            queue,
+            timeout,
+            lost,
+            pipelines: Mutex::default(),
+            arena: Mutex::default(),
+            used_bytes: AtomicUsize::new(0),
+        }))
+    }
+
+    pub fn check(&self) -> Result<()> {
+        match &*lock(&self.lost) {
+            Some(m) => Err(Error::DeviceLost(m.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn fail(&self, message: String) -> Error {
+        lock(&self.lost).get_or_insert(message.clone());
+        Error::DeviceLost(message)
+    }
+
+    fn pipeline(&self, source: String) -> Arc<wgpu::ComputePipeline> {
+        let mut cache = lock(&self.pipelines);
+        if let Some(p) = cache.get(&source) {
+            return p.clone();
+        }
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    // 셰이더가 공유 메모리를 읽기 전에 모두 쓴다.
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
+                cache: None,
+            });
+        cache.entry(source).or_insert(Arc::new(pipeline)).clone()
+    }
+
+    fn buffer(&self, size: u64, usage: Usage) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size.max(16).next_multiple_of(16),
+            usage,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// 버퍼를 만들고 채운다. 메모리가 모자라면 장치를 버리지 않고 오류만 돌려준다.
+    fn upload(&self, bytes: &[u8]) -> Result<wgpu::Buffer> {
+        let limits = self.device.limits();
+        let limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        if bytes.len() as u64 > limit {
+            return Err(Error::OutOfMemory(format!(
+                "{} byte buffer exceeds the device limit of {limit}",
+                bytes.len()
+            )));
+        }
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buffer = self.buffer(bytes.len() as u64, Usage::STORAGE | Usage::COPY_DST);
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            return Err(Error::OutOfMemory(e.to_string()));
+        }
+        self.queue.write_buffer(&buffer, 0, bytes);
+        // 제출하지 않으면 업로드용 임시 메모리가 다음 실행까지 쌓인다.
+        self.queue.submit([]);
+        self.check()?;
+        Ok(buffer)
+    }
+
+    fn wait(&self, index: wgpu::SubmissionIndex) -> Result<()> {
+        let wait = wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: Some(self.timeout),
+        };
+        self.device
+            .poll(wait)
+            .map_err(|e| self.fail(format!("waiting for the device failed: {e}")))?;
+        self.check()
+    }
+}
+
+/// 단계 하나를 실행할 준비물.
+struct Step {
+    pipeline: Arc<wgpu::ComputePipeline>,
+    /// 마지막은 항상 파라미터다.
+    buffers: Vec<Bound>,
+    params: wgpu::Buffer,
+    kind: Kind,
+    /// 출력 폭과 입력 폭.
+    n: usize,
+    k: usize,
+    eps: f32,
+}
+
+enum Bound {
+    Input,
+    Output,
+    Slot(usize),
+    Owned(wgpu::Buffer),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    MatMul,
+    Elements,
+    Norm,
+}
+
+pub(crate) struct GpuRegion {
+    gpu: Arc<Gpu>,
+    plan: Plan,
+    steps: Vec<Step>,
+    /// 자리마다 필요한 폭. 끝의 두 자리는 전치한 입력과 출력이다.
+    slots: Vec<usize>,
+    bindings: Mutex<(u64, Vec<wgpu::BindGroup>)>,
+    bytes: usize,
+    max_rows: usize,
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+impl GpuRegion {
+    /// 가중치를 올리고 셰이더를 컴파일한다. `budget`은 이 장치의 가중치 총량 상한이다.
+    pub fn new(gpu: &Arc<Gpu>, mut plan: Plan, budget: usize) -> Result<Self> {
+        gpu.check()?;
+        let weights = std::mem::take(&mut plan.weights);
+        let bytes: usize = weights.iter().map(|w| padded_blocks(w) * 4).sum();
+        let used = gpu.used_bytes.fetch_add(bytes, Ordering::Relaxed);
+        // 여기서부터 실패하면 `Drop`이 예약을 되돌린다.
+        let mut region = Self {
+            gpu: gpu.clone(),
+            plan,
+            steps: vec![],
+            slots: vec![],
+            bindings: Mutex::new((0, vec![])),
+            bytes,
+            max_rows: MAX_ROWS,
+        };
+        if used + bytes > budget {
+            return Err(Error::OutOfMemory(format!(
+                "weights need {bytes} bytes, {used} of the {budget} byte budget are in use"
+            )));
+        }
+        let mut slots = region.plan.slots.clone();
+        let input = slots.len();
+        slots.push(region.plan.input_width);
+        let output = slots.len();
+        slots.push(region.plan.output_width);
+
+        let limits = gpu.device.limits();
+        let widest = slots.iter().max().copied().unwrap_or(1) * 4;
+        let room = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size) as usize;
+        region.max_rows = MAX_ROWS.min(room / widest / TILE * TILE);
+        if region.max_rows == 0 {
+            return Err(Error::OutOfMemory(
+                "one tile of rows exceeds the device limit".into(),
+            ));
+        }
+
+        let mut buffers = Vec::with_capacity(weights.len());
+        for w in &weights {
+            buffers.push(gpu.upload(&weight_words(w))?);
+        }
+        let source = |s: Source| match s {
+            Source::Input => Bound::Slot(input),
+            Source::Slot(i) => Bound::Slot(i),
+        };
+        let mut steps = vec![Step::new(
+            gpu,
+            shaders::import(),
+            vec![Bound::Input, Bound::Slot(input)],
+            Kind::Elements,
+            region.plan.input_width,
+        )];
+        for stage in &region.plan.stages {
+            let target = Bound::Slot(stage.slot.unwrap_or(output));
+            steps.push(match &stage.op {
+                Op::MatMul { src, weight } => {
+                    let w = &weights[*weight];
+                    let bound = vec![Bound::Owned(buffers[*weight].clone()), source(*src), target];
+                    Step {
+                        k: w.inputs,
+                        ..Step::new(
+                            gpu,
+                            shaders::matmul(w.format),
+                            bound,
+                            Kind::MatMul,
+                            stage.width,
+                        )
+                    }
+                }
+                Op::RmsNorm { src, eps } => Step {
+                    eps: *eps,
+                    ..Step::new(
+                        gpu,
+                        shaders::rms_norm(),
+                        vec![source(*src), target],
+                        Kind::Norm,
+                        stage.width,
+                    )
+                },
+                Op::Map { leaves, code } => {
+                    let mut bound = vec![];
+                    for leaf in leaves {
+                        bound.push(match leaf {
+                            Leaf::Value(s) => source(*s),
+                            Leaf::Constant(c) => Bound::Owned(gpu.upload(bytemuck::cast_slice(c))?),
+                        });
+                    }
+                    bound.push(target);
+                    Step::new(
+                        gpu,
+                        shaders::map(leaves, code),
+                        bound,
+                        Kind::Elements,
+                        stage.width,
+                    )
+                }
+            });
+        }
+        steps.push(Step::new(
+            gpu,
+            shaders::export(),
+            vec![Bound::Slot(output), Bound::Output],
+            Kind::Elements,
+            region.plan.output_width,
+        ));
+        gpu.check()?;
+        region.steps = steps;
+        region.slots = slots;
+        Ok(region)
+    }
+
+    /// 공용 버퍼를 필요한 만큼 키우고 연결 정보를 맞춘다.
+    fn prepare(&self, arena: &mut Arena, rows: usize) -> Result<()> {
+        let gpu = &*self.gpu;
+        let padded = rows.next_multiple_of(TILE);
+        let fits =
+            |b: Option<&wgpu::Buffer>, size: usize| b.is_some_and(|b| b.size() >= size as u64);
+        let mut grown = false;
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        for (i, width) in self.slots.iter().enumerate() {
+            let size = width * padded * 4;
+            if !fits(arena.slots.get(i), size) {
+                let b = gpu.buffer(size as u64, Usage::STORAGE);
+                if i < arena.slots.len() {
+                    arena.slots[i] = b;
+                } else {
+                    arena.slots.push(b);
+                }
+                grown = true;
+            }
+        }
+        let (input, output) = (
+            self.plan.input_width * rows * 4,
+            self.plan.output_width * rows * 4,
+        );
+        for (buffer, size, usage) in [
+            (&mut arena.input, input, Usage::STORAGE | Usage::COPY_DST),
+            (&mut arena.output, output, Usage::STORAGE | Usage::COPY_SRC),
+            (
+                &mut arena.staging,
+                output,
+                Usage::COPY_DST | Usage::MAP_READ,
+            ),
+        ] {
+            if !fits(buffer.as_ref(), size) {
+                *buffer = Some(gpu.buffer(size as u64, usage));
+                grown = true;
+            }
+        }
+        if grown {
+            arena.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            // 만들다 만 버퍼를 남기면 다음 호출이 그것을 쓴다.
+            *arena = Arena::default();
+            return Err(Error::OutOfMemory(e.to_string()));
+        }
+        let mut bindings = lock(&self.bindings);
+        if bindings.0 != arena.generation {
+            let (input, output) = (arena.input.as_ref(), arena.output.as_ref());
+            bindings.1 = self
+                .steps
+                .iter()
+                .map(|s| {
+                    s.bind(
+                        gpu,
+                        &arena.slots,
+                        input.expect("sized above"),
+                        output.expect("sized above"),
+                    )
+                })
+                .collect();
+            bindings.0 = arena.generation;
+        }
+        Ok(())
+    }
+
+    fn run_rows(
+        &self,
+        arena: &mut Arena,
+        rows: usize,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<Timing> {
+        let gpu = &*self.gpu;
+        let start = Instant::now();
+        self.prepare(arena, rows)?;
+        let (Some(source), Some(result), Some(staging)) =
+            (&arena.input, &arena.output, &arena.staging)
+        else {
+            unreachable!("prepare fills every buffer");
+        };
+        gpu.queue
+            .write_buffer(source, 0, bytemuck::cast_slice(input));
+        let quads = rows.next_multiple_of(TILE) / 4;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let bindings = lock(&self.bindings);
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            for (step, bind) in self.steps.iter().zip(&bindings.1) {
+                let params = [
+                    rows as u32,
+                    quads as u32,
+                    step.n as u32,
+                    step.k as u32,
+                    step.k.div_ceil(256) as u32,
+                    4,
+                    8,
+                    step.eps.to_bits(),
+                ];
+                gpu.queue
+                    .write_buffer(&step.params, 0, bytemuck::cast_slice(&params));
+                pass.set_pipeline(&step.pipeline);
+                pass.set_bind_group(0, bind, &[]);
+                match step.kind {
+                    Kind::MatMul => pass.dispatch_workgroups(
+                        step.n.div_ceil(shaders::GROUP_OUTPUTS) as u32,
+                        (quads / 4) as u32,
+                        1,
+                    ),
+                    Kind::Norm => pass.dispatch_workgroups(quads as u32, 1, 1),
+                    Kind::Elements => {
+                        let groups = (step.n * quads).div_ceil(shaders::MAP_THREADS);
+                        // 셰이더가 줄마다 65,535개로 센다.
+                        if groups <= 65_535 {
+                            pass.dispatch_workgroups(groups as u32, 1, 1);
+                        } else {
+                            pass.dispatch_workgroups(65_535, groups.div_ceil(65_535) as u32, 1);
+                        }
+                    }
+                }
+            }
+        }
+        let bytes = std::mem::size_of_val(output) as u64;
+        encoder.copy_buffer_to_buffer(result, 0, staging, 0, bytes);
+        let index = gpu.queue.submit([encoder.finish()]);
+        let (send, receive) = std::sync::mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, 0..bytes, move |r| {
+            let _ = send.send(r);
+        });
+        let submitted = Instant::now();
+        gpu.wait(index)?;
+        if !matches!(receive.try_recv(), Ok(Ok(()))) {
+            return Err(gpu.fail("the result buffer could not be mapped".into()));
+        }
+        let finished = Instant::now();
+        {
+            let view = staging
+                .get_mapped_range(0..bytes)
+                .map_err(|e| gpu.fail(format!("the result buffer could not be read: {e}")))?;
+            output.copy_from_slice(bytemuck::cast_slice(&view));
+        }
+        staging.unmap();
+        Ok(Timing {
+            prepare: submitted - start,
+            execute: finished - submitted,
+            read_back: finished.elapsed(),
+        })
+    }
+}
+
+impl Drop for GpuRegion {
+    fn drop(&mut self) {
+        self.gpu.used_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+impl Region for GpuRegion {
+    fn input_width(&self) -> usize {
+        self.plan.input_width
+    }
+    fn output_width(&self) -> usize {
+        self.plan.output_width
+    }
+
+    fn run(&self, input: &[f32], output: &mut [f32]) -> Result<Timing> {
+        self.gpu.check()?;
+        check_shape(&self.plan, input, output)?;
+        let mut arena = lock(&self.gpu.arena);
+        let mut total = Timing::default();
+        let (iw, ow) = (self.plan.input_width, self.plan.output_width);
+        for (x, o) in input
+            .chunks(self.max_rows * iw)
+            .zip(output.chunks_mut(self.max_rows * ow))
+        {
+            let t = self.run_rows(&mut arena, x.len() / iw, x, o)?;
+            total.prepare += t.prepare;
+            total.execute += t.execute;
+            total.read_back += t.read_back;
+        }
+        Ok(total)
+    }
+}
+
+impl Step {
+    fn new(gpu: &Gpu, source: String, buffers: Vec<Bound>, kind: Kind, n: usize) -> Self {
+        Self {
+            pipeline: gpu.pipeline(source),
+            buffers,
+            params: gpu.buffer(32, Usage::UNIFORM | Usage::COPY_DST),
+            kind,
+            n,
+            k: n,
+            eps: 0.0,
+        }
+    }
+
+    fn bind(
+        &self,
+        gpu: &Gpu,
+        slots: &[wgpu::Buffer],
+        input: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let entries: Vec<wgpu::BindGroupEntry> = self
+            .buffers
+            .iter()
+            .map(|b| match b {
+                Bound::Input => input,
+                Bound::Output => output,
+                Bound::Slot(i) => &slots[*i],
+                Bound::Owned(b) => b,
+            })
+            .chain([&self.params])
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        })
+    }
+}
+
+/// 장치에 올릴 낱말 수.
+fn padded_blocks(w: &Weight) -> usize {
+    w.inputs.div_ceil(256) * w.outputs * shaders::block_words(w.format)
+}
+
+/// 셰이더가 읽는 배치로 바꾼다. Q4_K는 파일과 같은 바이트를 그대로 쓴다.
+fn weight_words(w: &Weight) -> std::borrow::Cow<'_, [u8]> {
+    let block = shaders::block_words(w.format) * 4;
+    match w.format {
+        Format::Q4K => (&w.data[..]).into(),
+        Format::Q6K => {
+            let mut out = Vec::with_capacity(padded_blocks(w) * 4);
+            for b in w.data.chunks_exact(210) {
+                out.extend_from_slice(b);
+                out.extend_from_slice(&[0, 0]);
+            }
+            out.into()
+        }
+        Format::F32 if w.inputs.is_multiple_of(256) => (&w.data[..]).into(),
+        Format::F32 => {
+            let mut out = Vec::with_capacity(padded_blocks(w) * 4);
+            for row in w.data.chunks_exact(w.inputs * 4) {
+                out.extend_from_slice(row);
+                out.resize(out.len().next_multiple_of(block), 0);
+            }
+            out.into()
+        }
+    }
+}
