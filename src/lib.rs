@@ -14,6 +14,8 @@ mod error;
 #[cfg(feature = "gpu")]
 mod probe;
 mod program;
+#[cfg(feature = "python")]
+mod python;
 mod region;
 mod scheduler;
 mod sequence;

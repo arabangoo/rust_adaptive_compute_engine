@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 (2026-12-27)
+
+- Python package with NumPy arrays, type stubs, and wheels for Windows, Linux, and macOS
+- The probe works from Python without setup: it runs in a second interpreter
+- `python` feature for the extension module; the library is now also built as a `cdylib`
+- Programs without a console no longer open a window while the GPU is tested on Windows
+- `ProbeReport::failure` no longer starts with a repeated "unsupported:"
+
 ## 0.3.0 (2026-12-26)
 
 - `ProgramBuilder::attention`: causal attention with grouped key heads and rotary position embedding, on the CPU and the GPU

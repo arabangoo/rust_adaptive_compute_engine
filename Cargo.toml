@@ -1,6 +1,6 @@
 [package]
 name = "rust_adaptive_compute_engine"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -9,12 +9,18 @@ repository = "https://github.com/arabangoo/rust_adaptive_compute_engine"
 readme = "README.md"
 keywords = ["gpu", "heterogeneous", "gemm", "wgpu", "quantization"]
 categories = ["concurrency", "mathematics", "hardware-support"]
-include = ["src/**", "examples/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
+include = ["src/**", "examples/**", "tests/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE", "*.pyi"]
 
 [features]
 default = ["gpu"]
 # wgpu 백엔드. 끄면 CPU만 쓰는 순수 Rust 크레이트가 된다.
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# 파이썬 확장 모듈. maturin으로 빌드한다.
+python = ["gpu", "dep:pyo3", "dep:numpy"]
+
+[lib]
+# cdylib은 파이썬 휠에 들어간다.
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 rayon = "1.10"
@@ -22,6 +28,8 @@ half = { version = "2.4", default-features = false, features = ["std"] }
 wgpu = { version = "30", optional = true, default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan"] }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", optional = true }
+pyo3 = { version = "0.30", optional = true, features = ["abi3-py39"] }
+numpy = { version = "0.30", optional = true }
 
 [dev-dependencies]
 # 정수 셰이더를 DXIL로 미리 번역할 때만 쓴다(`src/backend/gpu/dxil`).

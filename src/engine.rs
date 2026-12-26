@@ -119,7 +119,14 @@ impl EngineBuilder {
     /// 시험용으로 띄울 `ace-probe`의 경로. [`crate::probe_hook`]을 부를 수 없을 때 쓴다.
     #[cfg(feature = "gpu")]
     pub fn probe_program(mut self, path: impl Into<PathBuf>) -> Self {
-        self.gpu.probe.program = Some(path.into());
+        self.gpu.probe.command = vec![path.into().into_os_string()];
+        self
+    }
+
+    /// 인자까지 주어 시험용 프로그램을 띄운다. 그 프로그램은 [`crate::probe_hook`]을 불러야 한다.
+    #[cfg(feature = "python")]
+    pub(crate) fn probe_command(mut self, command: Vec<std::ffi::OsString>) -> Self {
+        self.gpu.probe.command = command;
         self
     }
 
@@ -260,7 +267,7 @@ impl Engine {
                 budget: usize::MAX,
                 probe: probe::Settings {
                     backends: Backend::defaults(),
-                    program: None,
+                    command: vec![],
                     timeout: Duration::from_secs(60),
                 },
             },

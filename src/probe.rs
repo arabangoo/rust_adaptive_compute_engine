@@ -12,6 +12,7 @@ use crate::sequence::Sequence;
 use crate::store;
 use crate::weight::{Format, Weight};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -291,8 +292,8 @@ pub struct ProbeReport {
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     pub backends: Vec<Backend>,
-    /// 시험용으로 띄울 실행 파일.
-    pub program: Option<PathBuf>,
+    /// 시험용으로 띄울 실행 파일과 인자. 비어 있으면 이 프로그램이나 곁의 `ace-probe`를 찾는다.
+    pub command: Vec<OsString>,
     pub timeout: Duration,
 }
 
@@ -310,7 +311,11 @@ pub(crate) fn open(
             failure: None,
         };
         let opened = open_one(backend, settings, dir, &mut report);
-        report.failure = opened.as_ref().err().map(ToString::to_string);
+        // 이유만 적는다. 자식이 보낸 글에는 오류 종류가 이미 들어 있다.
+        report.failure = opened.as_ref().err().map(|e| match e {
+            Error::Unsupported(why) => why.clone(),
+            e => e.to_string(),
+        });
         reports.push(report);
         if let Ok(gpu) = opened {
             return Some(gpu);
@@ -490,10 +495,7 @@ impl std::fmt::Display for ProbeError {
     }
 }
 
-fn probe_program(settings: &Settings) -> Option<PathBuf> {
-    if let Some(path) = &settings.program {
-        return Some(path.clone());
-    }
+fn default_program() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     if HOOKED.load(Ordering::Relaxed) {
         return Some(exe);
@@ -508,10 +510,24 @@ fn run_probe(
     report: &mut ProbeReport,
 ) -> std::result::Result<(), ProbeError> {
     let not_run = |m: String| ProbeError::NotRun(m);
-    let program = probe_program(settings).ok_or_else(|| {
-        not_run("no probe is available: call probe_hook() first in main, or ship ace-probe next to the program".into())
-    })?;
-    let mut child = Command::new(&program)
+    let (program, args) = match settings.command.split_first() {
+        Some((program, args)) => (PathBuf::from(program), args),
+        None => (
+            default_program().ok_or_else(|| {
+                not_run("no probe is available: call probe_hook() first in main, ship ace-probe next to the program, or set probe_program".into())
+            })?,
+            &[][..],
+        ),
+    };
+    let mut command = Command::new(&program);
+    #[cfg(windows)]
+    {
+        // 콘솔이 없는 프로그램이 띄워도 창이 뜨지 않게 한다.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .args(args)
         .env(CHILD, backend.name())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

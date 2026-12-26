@@ -1,19 +1,20 @@
 # rust_adaptive_compute_engine
 
-A Rust library that runs one computation on the CPU, the GPU, or both at the same time, whichever is fastest on the current machine. It is also called ACE, the Adaptive Compute Engine.
+A library for Rust and Python that runs one computation on the CPU, the GPU, or both at the same time, whichever is fastest on the current machine. It is also called ACE, the Adaptive Compute Engine.
 
 You describe what happens to one row of data: matrix products, normalization, elementwise functions, and attention to earlier rows. The engine compiles that description for both devices, measures them, and decides for each call which device gets which rows. If no GPU is usable, the same program runs on the CPU.
 
 | Property | Current source tree |
 | --- | --- |
-| Package version | `0.3.0`, alpha; see [CHANGELOG.md](CHANGELOG.md) |
+| Package version | `0.4.0`, alpha; see [CHANGELOG.md](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/CHANGELOG.md) |
 | Rust | Edition 2024, Rust 1.89 or later |
+| Python | CPython 3.9 or later with NumPy 1.21 or later; wheels need no Rust toolchain |
 | Default dependencies | `rayon`, `half`, and, through the `gpu` feature, `wgpu` 30, `pollster`, `bytemuck` |
 | GPU access | DirectX 12, Vulkan, or Metal through `wgpu`; no vendor toolkit |
-| Published package | None yet; depend on the Git repository |
+| Published package | [PyPI](https://pypi.org/project/rust_adaptive_compute_engine/) for Python; Rust projects depend on the Git repository |
 | License | Apache-2.0 |
 
-On the laptop used for development, a language model reads a 512-token prompt 3.2 times as fast with this library as with optimized CPU kernels. The GPU of that laptop is two to three times as fast as its CPU, so the engine mostly picks the GPU alone for long calls and the CPU for short ones; splitting pays off when the two have similar speed. [Performance](#12-performance) has the conditions, a faster alternative for Intel graphics, and the cases that do not gain.
+On the laptop used for development, a language model reads a 512-token prompt 3.2 times as fast with this library as with optimized CPU kernels. The GPU of that laptop is two to three times as fast as its CPU, so the engine mostly picks the GPU alone for long calls and the CPU for short ones; splitting pays off when the two have similar speed. [Performance](#13-performance) has the conditions, a faster alternative for Intel graphics, and the cases that do not gain.
 
 ## Research foundations
 
@@ -40,12 +41,13 @@ These references motivate the design. They do not certify results on other hardw
 8. [Opening a GPU safely](#8-opening-a-gpu-safely)
 9. [Failures and reports](#9-failures-and-reports)
 10. [Rust API reference](#10-rust-api-reference)
-11. [Bringing your own kernel](#11-bringing-your-own-kernel)
-12. [Performance](#12-performance)
-13. [Platform support, limits, and troubleshooting](#13-platform-support-limits-and-troubleshooting)
-14. [Build and test](#14-build-and-test)
-15. [Repository layout](#15-repository-layout)
-16. [License](#16-license)
+11. [Python API reference](#11-python-api-reference)
+12. [Bringing your own kernel](#12-bringing-your-own-kernel)
+13. [Performance](#13-performance)
+14. [Platform support, limits, and troubleshooting](#14-platform-support-limits-and-troubleshooting)
+15. [Build and test](#15-build-and-test)
+16. [Repository layout](#16-repository-layout)
+17. [License](#17-license)
 
 ## 1. Capabilities and scope
 
@@ -56,6 +58,7 @@ These references motivate the design. They do not certify results on other hardw
 - Test each GPU backend in a separate process first, so that a driver that crashes or computes wrong answers is found before your process touches it.
 - Recompute the GPU's rows on the CPU when the GPU fails during a call.
 - Plug in your own device code through the `Region` trait and use only the splitter.
+- Do all of this from Python with NumPy arrays, except for custom `Region` code.
 
 | Good fit | Poor fit |
 | --- | --- |
@@ -68,6 +71,8 @@ Programs with attention use one device per call. For all others, the gain of a s
 The library does not read model files, tokenize text, or generate tokens. It is the compute layer such a program calls.
 
 ## 2. Quick start
+
+### Rust
 
 ```rust,no_run
 use rust_adaptive_compute_engine::*;
@@ -99,9 +104,45 @@ fn main() -> Result<()> {
 
 Input and output are row-major `f32` slices. The number of rows follows from their length, so one kernel serves calls of any size.
 
-The first run takes a few seconds to test the GPU, compile shaders, and measure both devices. The results go to a cache directory and are reused by later runs. [examples/quickstart.rs](examples/quickstart.rs) is a runnable version.
+The first run takes a few seconds to test the GPU, compile shaders, and measure both devices. The results go to a cache directory and are reused by later runs. [examples/quickstart.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/examples/quickstart.rs) is a runnable version.
+
+### Python
+
+```bash
+pip install rust_adaptive_compute_engine
+```
+
+```python
+import numpy as np
+import rust_adaptive_compute_engine as ace
+
+engine = ace.Engine()
+
+# y = tanh(x @ w.T + bias)
+w = np.full((1024, 768), 0.001, dtype=np.float32)  # (outputs, inputs)
+b = ace.ProgramBuilder(768)
+y = b.matmul(b.input(), ace.Weight.from_f32(w))
+y = b.binary("add", y, b.constant(np.full(1024, 0.1, dtype=np.float32)))
+kernel = engine.compile(b.finish(b.unary("tanh", y)))
+
+x = np.full((256, 768), 0.5, dtype=np.float32)
+out, report = kernel.run(x)
+print(out.shape, report)
+```
+
+No probe setup is needed. See the [Python API reference](#11-python-api-reference).
 
 ## 3. Installation and features
+
+Python:
+
+```bash
+pip install rust_adaptive_compute_engine
+```
+
+There are wheels for Windows x86-64, Linux x86-64 and ARM64 with glibc 2.17 or later, and macOS on Intel and Apple silicon. Elsewhere pip builds from source, which needs Rust 1.89 or later.
+
+Rust:
 
 ```toml
 [dependencies]
@@ -111,6 +152,7 @@ rust_adaptive_compute_engine = { git = "https://github.com/arabangoo/rust_adapti
 | Feature | Default | Effect |
 | --- | --- | --- |
 | `gpu` | on | Adds the `wgpu` backend, `probe_hook`, `Backend`, `ProbeReport`, the GPU methods of `EngineBuilder`, and the `ace-probe` program |
+| `python` | off | The Python extension module; used by the wheel build, not by Rust programs |
 
 With `default-features = false` the crate is a CPU engine without graphics dependencies. Programs, weights, policies, and `run_split` stay the same.
 
@@ -128,7 +170,7 @@ No compiler flags are needed. CPU kernels for AVX-512 and AVX2 are chosen at run
 
 Each device is modeled as a fixed cost plus a cost per row. Extra factors record how much each device slows down when both run, and how long it takes to start and join them.
 
-- Time that involves the CPU, alone or in a split, counts 1.5 times when it is compared with the GPU alone. An integrated GPU shares its power budget with the CPU, so a split can win a single call and still slow down all the calls after it. Timing one call does not show this; [Performance](#12-performance) has a measurement. A split therefore needs devices of similar speed.
+- Time that involves the CPU, alone or in a split, counts 1.5 times when it is compared with the GPU alone. An integrated GPU shares its power budget with the CPU, so a split can win a single call and still slow down all the calls after it. Timing one call does not show this; [Performance](#13-performance) has a measurement. A split therefore needs devices of similar speed.
 - Small calls stay on the CPU because the fixed cost of a GPU call, about 4 ms on the test laptop, outweighs the work.
 - Options that were not chosen are measured again now and then, because a record made on a cold, idle machine misleads on a hot, busy one. This costs about 1 percent of the run time.
 - While both devices work, the CPU part leaves one thread free. With every core busy the graphics driver is not scheduled in time and the GPU part can take several times as long.
@@ -215,7 +257,7 @@ branch.truncate(40); // forget the last position
 - Results do not depend on how the positions are divided into calls, apart from the rounding differences between [devices](#7-policies-precision-and-reproducibility).
 - The CPU accepts any even head width. The GPU needs a multiple of 8, at most 128; other programs run on the CPU and `kernel.gpu_error()` says why.
 
-[examples/bench.rs](examples/bench.rs) builds a complete transformer layer.
+[examples/bench.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/examples/bench.rs) builds a complete transformer layer.
 
 ## 6. Weights
 
@@ -279,6 +321,8 @@ The child process can be started in three ways:
 | Call `probe_hook()` first in `main` | Normal programs; the program tests with a copy of itself |
 | Ship `ace-probe` in the same directory as the program | `main` cannot be changed |
 | `Engine::builder().probe_program(path)` | The probe lives elsewhere, for example in tests or language bindings |
+
+The Python package does this by itself: it starts a second Python interpreter that loads only the extension module. See [Python in other programs](#python-in-other-programs) for the exceptions.
 
 Without any of them the engine does not use the GPU, and `probe_reports()` says so.
 
@@ -347,7 +391,57 @@ Environment variables:
 | `ACE_GPU_INTEGER` | `0` or `1` turns the integer GPU kernels off or on without timing them; applies when the probe runs, not to stored verdicts |
 | `ACE_ALLOW_SOFTWARE` | `1` accepts a software GPU, for testing without hardware |
 
-## 11. Bringing your own kernel
+## 11. Python API reference
+
+The Python classes mirror the Rust types, so sections 4 to 9 apply to both. The package includes type stubs with a description of every method: [rust_adaptive_compute_engine.pyi](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/rust_adaptive_compute_engine.pyi).
+
+| Python | Notes |
+| --- | --- |
+| `Engine(*, precision="fast", threads=None, cpu_only=False, backends=None, gpu_memory_budget=None, gpu_timeout=60.0, cache=True, cache_dir=None, probe_program=None)` | `precision` is `"fast"` or `"exact"`; `backends` is a list of `"dx12"`, `"vulkan"`, `"metal"`; the timeout is in seconds; `cache=False` stores nothing |
+| `engine.gpu_name`, `engine.probe_reports`, `engine.compile(program)` | |
+| `Weight.from_f32(values)` | Shape `(outputs, inputs)`, the same as `torch.nn.Linear.weight` |
+| `Weight(format, inputs, outputs, data)` | `"f32"`, `"q4_k"`, or `"q6_k"`; `data` is `bytes` or a `uint8` array, such as a tensor of a GGUF file |
+| `weight.dequantize()` | A `float32` array |
+| `ProgramBuilder(width)` | `input`, `constant`, `matmul`, `rms_norm(x, eps, groups=1)`, `attention(q, k, v, heads=..., kv_heads=None, rotary_base=None)`, `unary(op, x, c=None)`, `binary(op, a, b)`, `finish` |
+| `Program.matmul(weight)`, `Program.gated_ffn(gate, up, down)` | |
+| `kernel.run(x, policy=None, out=None)` | Returns `(output, report)` |
+| `kernel.sequence()`, `kernel.extend(sequence, x, policy=None, out=None)` | For programs with attention |
+| `kernel.planned_gpu_rows(rows)`, `kernel.gpu_error` | |
+| `len(sequence)`, `sequence.truncate(n)`, `sequence.copy()`, `sequence.nbytes` | |
+
+- Operations are named by strings: `"silu"`, `"gelu_tanh"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"exp"`, `"abs"`, `"square"`, and `"scale"` and `"offset"` with the constant `c`; `"add"`, `"sub"`, `"mul"`, `"min"`, `"max"` for two values.
+- `policy` is `"auto"`, `"cpu"`, `"gpu"`, or a number from 0 to 1, the share of the rows for the GPU.
+- Inputs are two-dimensional `float32` arrays. Other types raise `TypeError` instead of being converted silently. Arrays that are not C-contiguous are copied first.
+- `out` receives the result without a new allocation. It must be a C-contiguous `float32` array of the right shape that does not overlap the input.
+- `report` has `rows`, `gpu_rows`, `elapsed`, `cpu_time`, and `gpu_time` in seconds, and `recovered`, the reason if the CPU had to recompute the GPU's rows.
+- Wrong shapes and names raise `ValueError`. `UnsupportedError`, `DeviceLostError`, and `OutOfMemoryError` are subclasses of `EngineError`, which is a `RuntimeError`.
+- The interpreter lock is released during `run`, `extend`, `compile`, and the probe, so other Python threads continue. Do not change an input array from another thread while a call reads it.
+
+One attention layer that reads a prompt and then one more position:
+
+```python
+import numpy as np
+import rust_adaptive_compute_engine as ace
+
+w = np.random.default_rng(0).standard_normal((64, 64), dtype=np.float32) / 8
+b = ace.ProgramBuilder(64)
+x = b.input()
+q, k, v = (b.matmul(x, ace.Weight.from_f32(w)) for _ in range(3))
+y = b.binary("add", x, b.attention(q, k, v, heads=4, rotary_base=10_000.0))
+kernel = ace.Engine().compile(b.finish(y))
+
+sequence = kernel.sequence()
+prompt, _ = kernel.extend(sequence, np.ones((100, 64), dtype=np.float32))
+step, report = kernel.extend(sequence, np.ones((1, 64), dtype=np.float32))
+print(len(sequence), report)
+```
+
+### Python in other programs
+
+- **Embedded or frozen Python.** The probe starts `sys.executable`. In a program that embeds Python, or an application packed with a tool such as PyInstaller, that would open the application again. The engine therefore starts it only if its name begins with `python` and `sys.frozen` is not set. Otherwise it uses the CPU, and `probe_reports` says that no probe is available. To use the GPU there, build `ace-probe` from this repository with the same version and pass its path as `probe_program`.
+- **`fork`.** The threads of an engine do not exist in a forked child. Using a parent's engine or kernel there raises `RuntimeError`. Create the engine in the child, or use the `spawn` start method of `multiprocessing`.
+
+## 12. Bringing your own kernel
 
 If you already have code for two devices, implement `Region` for each and call `run_split`. The rows of the two parts cannot overlap: the output is divided with `split_at_mut`, so the borrow checker enforces it. If the second region returns an error or panics, the first one recomputes its rows.
 
@@ -380,9 +474,9 @@ assert!(matches!(outcome, Outcome::AsPlanned { .. }));
 # Ok::<(), Error>(())
 ```
 
-`run_split` does not check that the two regions compute the same function. [examples/custom_region.rs](examples/custom_region.rs) also shows recovery from a failure.
+`run_split` does not check that the two regions compute the same function. [examples/custom_region.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/examples/custom_region.rs) also shows recovery from a failure.
 
-## 12. Performance
+## 13. Performance
 
 Measured on 2026-12-26 with an Intel Core i7-1195G7 (4 cores, 8 threads), its Iris Xe integrated GPU with driver 30.0.100.9836 from 2021, 32 GB LPDDR4x-4267, Windows 11 on AC power, and `Precision::Fast`. One laptop does not predict yours: run the benchmark.
 
@@ -457,13 +551,14 @@ cargo run --release --example bench -- ffn 512 6 sustained   # 6 seconds per opt
 cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devices
 ```
 
-## 13. Platform support, limits, and troubleshooting
+## 14. Platform support, limits, and troubleshooting
 
 | Platform | Status |
 | --- | --- |
 | Windows x86-64, DirectX 12 | Tested on a real GPU |
 | Linux x86-64, Vulkan | Tested with a software GPU only |
 | macOS on Apple silicon, Metal | Tested by the CI workflow on a virtualized GPU; speed never measured |
+| Python wheels | The Windows wheel is tested on a real GPU, the Linux x86-64 wheel with a software GPU; the wheels for Linux ARM64 and Intel Macs are built but not run |
 | ARM CPUs | Work through portable code without hand-written vector kernels, so expect low CPU speed |
 | NPUs | Not supported |
 
@@ -483,14 +578,14 @@ cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devic
 | Symptom | Check |
 | --- | --- |
 | `gpu_name()` is `None` | Print `probe_reports()`, or run `ace-probe` |
-| "no probe is available" | Call `probe_hook()` first in `main`, or pass `probe_program` |
+| "no probe is available" | Call `probe_hook()` first in `main`, or pass `probe_program`; in Python see [Python in other programs](#python-in-other-programs) |
 | "remembered; delete the probe cache to retry" | The backend failed within the last seven days; update the driver, then empty the cache directory |
 | The program seems to start twice | Expected during the probe; `probe_hook()` must run before anything with side effects |
 | `gpu_rows` is always 0 | The calls may be too small; compare `Policy::Cpu` and `Policy::Gpu`, and merge operations into one program |
 | Output differs slightly between runs | See [reproducibility](#7-policies-precision-and-reproducibility) |
 | The first call to `compile` is slow | Shader compilation and measurement; later programs of the same shape reuse both |
 
-## 14. Build and test
+## 15. Build and test
 
 ```bash
 cargo test --release                      # includes the GPU if one is usable
@@ -509,36 +604,46 @@ Test in release mode too. Shader optimization is enabled only there, and during 
 
 The correctness tests compare every format and operation with double-precision references that do not share code with the engine. The probe tests start children that crash, hang, and answer nonsense. `unsafe` code is denied except in the CPU backend, where the vector kernels are tested against portable code, and in the one call that hands a precompiled shader to the driver.
 
+### Python package
+
+```bash
+pip install .                             # needs Rust; pip fetches maturin
+python tests/test_python_binding.py       # tests the installed package
+```
+
+The same test variables apply. A pushed tag such as `v0.4.0` makes [release.yml](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/.github/workflows/release.yml) build the wheels, test them, and publish to PyPI. Started by hand, the workflow builds and tests without publishing.
+
 ### Changing a shader
 
-[shaders.rs](src/backend/gpu/shaders.rs) generates every shader as WGSL. The DirectX versions in [dxil](src/backend/gpu/dxil) are looked up by a fingerprint of that text, so a changed shader no longer finds its old translation, and a test fails to remind you. To translate again, download the [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler/releases) and run:
+[shaders.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/backend/gpu/shaders.rs) generates every shader as WGSL. The DirectX versions in [dxil](https://github.com/arabangoo/rust_adaptive_compute_engine/tree/main/src/backend/gpu/dxil) are looked up by a fingerprint of that text, so a changed shader no longer finds its old translation, and a test fails to remind you. To translate again, download the [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler/releases) and run:
 
 ```bash
 ACE_DXC=/path/to/dxc.exe cargo test --lib bake -- --ignored
 ```
 
-If a change can alter speed or results, also raise `REVISION` in [mod.rs](src/backend/gpu/mod.rs). It discards the verdicts and measurements that users have stored.
+If a change can alter speed or results, also raise `REVISION` in [mod.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/backend/gpu/mod.rs). It discards the verdicts and measurements that users have stored.
 
-## 15. Repository layout
+## 16. Repository layout
 
 | Path | Responsibility |
 | --- | --- |
-| [src/program.rs](src/program.rs) | Program builder, lowering, fusion, buffer assignment |
-| [src/weight.rs](src/weight.rs) | Weight formats and decoding |
-| [src/sequence.rs](src/sequence.rs) | Stored keys and values of attention |
-| [src/region.rs](src/region.rs) | The `Region` trait and timings |
-| [src/scheduler.rs](src/scheduler.rs) | Row split and recovery |
-| [src/cost.rs](src/cost.rs) | Time model, choice of the split, budgeted re-measurement |
-| [src/engine.rs](src/engine.rs) | Engine, kernels, policies, thread pools |
-| [src/probe.rs](src/probe.rs) | Child-process test, stored verdicts, crash markers |
-| [src/store.rs](src/store.rs) | Cache files |
-| [src/backend/cpu](src/backend/cpu) | Integer and `f32` kernels, elementwise operations, attention |
-| [src/backend/gpu](src/backend/gpu) | Shader generation and `wgpu` execution |
-| [src/backend/gpu/dxil](src/backend/gpu/dxil) | Precompiled DirectX shaders and the test that builds them |
-| [src/bin/ace-probe.rs](src/bin/ace-probe.rs) | Diagnostic program and probe child |
-| [examples](examples) | Quick start, custom region, benchmark |
-| [tests](tests) | Correctness and fault injection |
+| [src/program.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/program.rs) | Program builder, lowering, fusion, buffer assignment |
+| [src/weight.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/weight.rs) | Weight formats and decoding |
+| [src/sequence.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/sequence.rs) | Stored keys and values of attention |
+| [src/region.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/region.rs) | The `Region` trait and timings |
+| [src/scheduler.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/scheduler.rs) | Row split and recovery |
+| [src/cost.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/cost.rs) | Time model, choice of the split, budgeted re-measurement |
+| [src/engine.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/engine.rs) | Engine, kernels, policies, thread pools |
+| [src/probe.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/probe.rs) | Child-process test, stored verdicts, crash markers |
+| [src/store.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/store.rs) | Cache files |
+| [src/backend/cpu](https://github.com/arabangoo/rust_adaptive_compute_engine/tree/main/src/backend/cpu) | Integer and `f32` kernels, elementwise operations, attention |
+| [src/backend/gpu](https://github.com/arabangoo/rust_adaptive_compute_engine/tree/main/src/backend/gpu) | Shader generation and `wgpu` execution |
+| [src/backend/gpu/dxil](https://github.com/arabangoo/rust_adaptive_compute_engine/tree/main/src/backend/gpu/dxil) | Precompiled DirectX shaders and the test that builds them |
+| [src/python.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/python.rs), [rust_adaptive_compute_engine.pyi](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/rust_adaptive_compute_engine.pyi) | Python bindings and their type stubs |
+| [src/bin/ace-probe.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/bin/ace-probe.rs) | Diagnostic program and probe child |
+| [examples](https://github.com/arabangoo/rust_adaptive_compute_engine/tree/main/examples) | Quick start, custom region, benchmark |
+| [tests](https://github.com/arabangoo/rust_adaptive_compute_engine/tree/main/tests) | Correctness, fault injection, and the Python package |
 
-## 16. License
+## 17. License
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/LICENSE)

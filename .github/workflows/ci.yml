@@ -56,6 +56,23 @@ jobs:
           ACE_REQUIRE_GPU: 1
           ACE_GPU_INTEGER: 0
 
+  # 휠을 설치해 파이썬에서 부르고, 시험용 자식 프로세스까지 소프트웨어 Vulkan으로 실제로 띄운다.
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - run: python -m pip install .
+      - run: python tests/test_python_binding.py
+        env:
+          ACE_ALLOW_SOFTWARE: 1
+          ACE_REQUIRE_GPU: 1
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -67,6 +84,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets
       - run: cargo clippy --locked --all-targets --no-default-features
+      - run: cargo clippy --locked --features python
       - run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -78,3 +96,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked
+      - run: cargo check --locked --features python
