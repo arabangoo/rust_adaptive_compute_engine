@@ -21,6 +21,7 @@ dynamic = ["version"]
 
 [project.urls]
 Repository = "https://github.com/arabangoo/rust_adaptive_compute_engine"
+Changelog = "https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/CHANGELOG.md"
 
 [tool.maturin]
 module-name = "rust_adaptive_compute_engine"

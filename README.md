@@ -4,17 +4,19 @@ A library for Rust and Python that runs one computation on the CPU, the GPU, or 
 
 You describe what happens to one row of data: matrix products, normalization, elementwise functions, and attention to earlier rows. The engine compiles that description for both devices, measures them, and decides for each call which device gets which rows. If no GPU is usable, the same program runs on the CPU.
 
+This document is the complete developer manual. It covers installation, the execution model, both APIs, embedding, measured performance, limits, and how the package is built and released.
+
 | Property | Current source tree |
 | --- | --- |
-| Package version | `0.4.0`, alpha; see [CHANGELOG.md](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/CHANGELOG.md) |
+| Package version | `0.4.1`, alpha; see [CHANGELOG.md](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/CHANGELOG.md) |
 | Rust | Edition 2024, Rust 1.89 or later |
 | Python | CPython 3.9 or later with NumPy 1.21 or later; wheels need no Rust toolchain |
 | Default dependencies | `rayon`, `half`, and, through the `gpu` feature, `wgpu` 30, `pollster`, `bytemuck` |
 | GPU access | DirectX 12, Vulkan, or Metal through `wgpu`; no vendor toolkit |
-| Published package | [PyPI](https://pypi.org/project/rust_adaptive_compute_engine/) for Python; Rust projects depend on the Git repository |
+| Published package | [PyPI](https://pypi.org/project/rust_adaptive_compute_engine/) for Python. Not on crates.io; Rust projects depend on the Git repository |
 | License | Apache-2.0 |
 
-On the laptop used for development, a language model reads a 512-token prompt 3.2 times as fast with this library as with optimized CPU kernels. The GPU of that laptop is two to three times as fast as its CPU, so the engine mostly picks the GPU alone for long calls and the CPU for short ones; splitting pays off when the two have similar speed. [Performance](#13-performance) has the conditions, a faster alternative for Intel graphics, and the cases that do not gain.
+On the laptop used for development, a language model reads a 512-token prompt 3.2 times as fast with this library as with optimized CPU kernels. The GPU of that laptop is two to three times as fast as its CPU, so the engine mostly picks the GPU alone for long calls and the CPU for short ones; splitting pays off when the two have similar speed. [Performance](#14-performance) has the conditions, a faster alternative for Intel graphics, and the cases that do not gain.
 
 ## Research foundations
 
@@ -42,12 +44,13 @@ These references motivate the design. They do not certify results on other hardw
 9. [Failures and reports](#9-failures-and-reports)
 10. [Rust API reference](#10-rust-api-reference)
 11. [Python API reference](#11-python-api-reference)
-12. [Bringing your own kernel](#12-bringing-your-own-kernel)
-13. [Performance](#13-performance)
-14. [Platform support, limits, and troubleshooting](#14-platform-support-limits-and-troubleshooting)
-15. [Build and test](#15-build-and-test)
-16. [Repository layout](#16-repository-layout)
-17. [License](#17-license)
+12. [Embedding into a program or service](#12-embedding-into-a-program-or-service)
+13. [Bringing your own kernel](#13-bringing-your-own-kernel)
+14. [Performance](#14-performance)
+15. [Platform support, limits, and troubleshooting](#15-platform-support-limits-and-troubleshooting)
+16. [Build and test](#16-build-and-test)
+17. [Repository layout](#17-repository-layout)
+18. [License](#18-license)
 
 ## 1. Capabilities and scope
 
@@ -104,7 +107,7 @@ fn main() -> Result<()> {
 
 Input and output are row-major `f32` slices. The number of rows follows from their length, so one kernel serves calls of any size.
 
-The first run takes a few seconds to test the GPU, compile shaders, and measure both devices. The results go to a cache directory and are reused by later runs. [examples/quickstart.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/examples/quickstart.rs) is a runnable version.
+[examples/quickstart.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/examples/quickstart.rs) is a runnable version.
 
 ### Python
 
@@ -132,21 +135,47 @@ print(out.shape, report)
 
 No probe setup is needed. See the [Python API reference](#11-python-api-reference).
 
+### The first run
+
+In both languages the first run takes a few seconds to test the GPU, compile shaders, and measure both devices. The results go to a [cache directory](#10-rust-api-reference) and are reused by later runs.
+
 ## 3. Installation and features
 
-Python:
+### Python from PyPI
 
 ```bash
-pip install rust_adaptive_compute_engine
+pip install rust_adaptive_compute_engine             # or -U to upgrade
+pip install rust_adaptive_compute_engine==0.4.1      # alpha: pin the version in projects
+python -c "import rust_adaptive_compute_engine as ace; print(*ace.Engine(cache=False).probe_reports, sep='\n')"
 ```
 
-There are wheels for Windows x86-64, Linux x86-64 and ARM64 with glibc 2.17 or later, and macOS on Intel and Apple silicon. Elsewhere pip builds from source, which needs Rust 1.89 or later.
+The last command tests the GPU and prints what the engine can use, or why it cannot. The package needs only NumPy.
 
-Rust:
+| Platform | What pip installs |
+| --- | --- |
+| Windows x86-64 | Wheel |
+| Linux x86-64 and ARM64, glibc 2.17 or later | Wheel |
+| macOS 10.12 or later on Intel, 11 or later on Apple silicon | Wheel |
+| Others, such as Alpine Linux or Windows on ARM | Source distribution; needs Rust 1.89 or later and is not tested |
+
+One wheel serves all versions of CPython from 3.9 (`abi3`). PyPy and the free-threaded builds of CPython are not tested.
+
+For a machine without Internet access, download on a connected one with the same platform and Python version, then copy the directory:
+
+```bash
+pip download -d wheels rust_adaptive_compute_engine==0.4.1
+pip install --no-index --find-links wheels rust_adaptive_compute_engine
+```
+
+### What the GPU needs
+
+Windows and macOS need nothing besides the graphics driver. Linux needs a Vulkan driver and the loader `libvulkan.so.1`; minimal container images have neither, and the engine then uses the CPU.
+
+### Rust from Git
 
 ```toml
 [dependencies]
-rust_adaptive_compute_engine = { git = "https://github.com/arabangoo/rust_adaptive_compute_engine" }
+rust_adaptive_compute_engine = { git = "https://github.com/arabangoo/rust_adaptive_compute_engine", tag = "v0.4.1" }
 ```
 
 | Feature | Default | Effect |
@@ -163,14 +192,14 @@ No compiler flags are needed. CPU kernels for AVX-512 and AVX2 are chosen at run
 1. **Lowering.** Unused operations are dropped, consecutive elementwise operations are fused, and intermediate values are assigned to reusable buffers. Both devices execute the same list of stages.
 2. **Compilation.** The CPU backend repacks quantized weights for its integer kernels. The GPU backend uploads its own copy of the weights and builds the shaders.
 3. **Measurement.** When a program shape is seen for the first time, both devices are timed at 32 and 128 rows. Programs with the same structure, widths, and formats share one record, so the repeated layers of a model are measured once.
-4. **Choosing.** A program without attention can be split: the first rows go to the GPU, in multiples of 32, and the rest to the CPU. Each device writes to its own part of the caller's output. All stages of the GPU part are sent in one submission, and only the final result is copied back. A program with [attention](#attention-and-sequences) goes to one device as a whole, because its rows depend on each other.
+4. **Choosing.** A program without attention can be split: the first rows go to the GPU, in multiples of 32, and the rest to the CPU. Each device writes to its own part of the caller's output. All stages of the GPU part are sent in one submission, or in a few for programs as large as a whole model, so that none runs into the time limit of the driver. Only the final result is copied back. A program with [attention](#attention-and-sequences) goes to one device as a whole, because its rows depend on each other.
 5. **Learning.** Every call with `Policy::Auto` refines the record, separately for each power of two in the number of rows. What a process learns stays in that process; the cache keeps only the first measurement.
 
 ### How the automatic policy decides
 
 Each device is modeled as a fixed cost plus a cost per row. Extra factors record how much each device slows down when both run, and how long it takes to start and join them.
 
-- Time that involves the CPU, alone or in a split, counts 1.5 times when it is compared with the GPU alone. An integrated GPU shares its power budget with the CPU, so a split can win a single call and still slow down all the calls after it. Timing one call does not show this; [Performance](#13-performance) has a measurement. A split therefore needs devices of similar speed.
+- Time that involves the CPU, alone or in a split, counts 1.5 times when it is compared with the GPU alone. An integrated GPU shares its power budget with the CPU, so a split can win a single call and still slow down all the calls after it. Timing one call does not show this; [Performance](#14-performance) has a measurement. A split therefore needs devices of similar speed.
 - Small calls stay on the CPU because the fixed cost of a GPU call, about 4 ms on the test laptop, outweighs the work.
 - Options that were not chosen are measured again now and then, because a record made on a cold, idle machine misleads on a hot, busy one. This costs about 1 percent of the run time.
 - While both devices work, the CPU part leaves one thread free. With every core busy the graphics driver is not scheduled in time and the GPU part can take several times as long.
@@ -328,7 +357,7 @@ Without any of them the engine does not use the GPU, and `probe_reports()` says 
 
 The probe lowers the risk but proves nothing. A driver that crashes only sometimes can pass the test and still take down your process. If that is unacceptable, use `Engine::builder().cpu_only()`.
 
-To see what this machine offers:
+To see what this machine offers, run `ace-probe` from the repository. The wheel does not contain it; [the command for Python](#python-from-pypi) prints the same information.
 
 ```bash
 cargo run --release --bin ace-probe
@@ -375,14 +404,14 @@ A program that does not fit on the GPU still compiles. It runs on the CPU, and `
 | --- | --- |
 | `precision(Precision)` | `Fast` |
 | `threads(n)` | Number of logical processors |
-| `cache_dir(Option<PathBuf>)` | The user's cache directory; `None` stores nothing and tests the GPU every time |
+| `cache_dir(Option<PathBuf>)` | `rust_adaptive_compute_engine` in the user's cache directory: `%LOCALAPPDATA%`, `~/Library/Caches`, or `$XDG_CACHE_HOME` and otherwise `~/.cache`; `None` stores nothing and tests the GPU every time |
 | `cpu_only()` | GPU enabled |
 | `backends(&[Backend])` | Windows: DirectX 12, then Vulkan. Apple systems: Metal. Others: Vulkan |
 | `gpu_memory_budget(bytes)` | Unlimited; counts copies of weights, keys, and values, not temporary buffers |
 | `gpu_timeout(duration)` | 60 seconds, for the probe and for each submission |
 | `probe_program(path)` | See [Opening a GPU safely](#8-opening-a-gpu-safely) |
 
-Environment variables:
+Environment variables, for Rust and Python:
 
 | Name | Effect |
 | --- | --- |
@@ -393,21 +422,21 @@ Environment variables:
 
 ## 11. Python API reference
 
-The Python classes mirror the Rust types, so sections 4 to 9 apply to both. The package includes type stubs with a description of every method: [rust_adaptive_compute_engine.pyi](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/rust_adaptive_compute_engine.pyi).
+The Python classes mirror the Rust types, so sections [4](#4-execution-model) to [9](#9-failures-and-reports) and the environment variables of [section 10](#10-rust-api-reference) apply to both. The package includes type stubs with a description of every method: [rust_adaptive_compute_engine.pyi](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/rust_adaptive_compute_engine.pyi).
 
 | Python | Notes |
 | --- | --- |
-| `Engine(*, precision="fast", threads=None, cpu_only=False, backends=None, gpu_memory_budget=None, gpu_timeout=60.0, cache=True, cache_dir=None, probe_program=None)` | `precision` is `"fast"` or `"exact"`; `backends` is a list of `"dx12"`, `"vulkan"`, `"metal"`; the timeout is in seconds; `cache=False` stores nothing |
-| `engine.gpu_name`, `engine.probe_reports`, `engine.compile(program)` | |
+| `Engine(*, precision="fast", threads=None, cpu_only=False, backends=None, gpu_memory_budget=None, gpu_timeout=60.0, cache=True, cache_dir=None, probe_program=None)` | `precision` is `"fast"` or `"exact"`; `backends` is a list of `"dx12"`, `"vulkan"`, `"metal"`; the timeout is in seconds; `cache=False` stores nothing; the other defaults are those of `EngineBuilder` |
+| `engine.gpu_name`, `engine.probe_reports`, `engine.compile(program)` | The name is `None` without a GPU; each report has `backend`, `adapter`, `integer`, and `failure` |
 | `Weight.from_f32(values)` | Shape `(outputs, inputs)`, the same as `torch.nn.Linear.weight` |
-| `Weight(format, inputs, outputs, data)` | `"f32"`, `"q4_k"`, or `"q6_k"`; `data` is `bytes` or a `uint8` array, such as a tensor of a GGUF file |
-| `weight.dequantize()` | A `float32` array |
-| `ProgramBuilder(width)` | `input`, `constant`, `matmul`, `rms_norm(x, eps, groups=1)`, `attention(q, k, v, heads=..., kv_heads=None, rotary_base=None)`, `unary(op, x, c=None)`, `binary(op, a, b)`, `finish` |
-| `Program.matmul(weight)`, `Program.gated_ffn(gate, up, down)` | |
+| `Weight(format, inputs, outputs, data)` | `"f32"`, `"q4_k"`, or `"q6_k"`; `data` is `bytes`, `bytearray`, or a `uint8` array, such as a tensor of a GGUF file |
+| `weight.dequantize()` | A `float32` array of shape `(outputs, inputs)` |
+| `ProgramBuilder(width)` | `input`, `constant`, `matmul`, `rms_norm(x, eps, groups=1)`, `attention(q, k, v, heads=..., kv_heads=None, rotary_base=None)`, `unary(op, x, c=None)`, `binary(op, a, b)`, `finish(output)` |
+| `Program.matmul(weight)`, `Program.gated_ffn(gate, up, down)` | The two common shapes from [section 5](#5-describing-a-program) |
 | `kernel.run(x, policy=None, out=None)` | Returns `(output, report)` |
-| `kernel.sequence()`, `kernel.extend(sequence, x, policy=None, out=None)` | For programs with attention |
-| `kernel.planned_gpu_rows(rows)`, `kernel.gpu_error` | |
-| `len(sequence)`, `sequence.truncate(n)`, `sequence.copy()`, `sequence.nbytes` | |
+| `kernel.sequence()`, `kernel.extend(sequence, x, policy=None, out=None)` | Required for programs with attention; same result as `run` |
+| `kernel.planned_gpu_rows(rows)`, `kernel.gpu_error` | What `"auto"` would do now; why this kernel cannot use the GPU, or `None` |
+| `len(sequence)`, `sequence.truncate(n)`, `sequence.copy()`, `sequence.nbytes` | A copy shares the stored values until one side changes |
 
 - Operations are named by strings: `"silu"`, `"gelu_tanh"`, `"relu"`, `"sigmoid"`, `"tanh"`, `"exp"`, `"abs"`, `"square"`, and `"scale"` and `"offset"` with the constant `c`; `"add"`, `"sub"`, `"mul"`, `"min"`, `"max"` for two values.
 - `policy` is `"auto"`, `"cpu"`, `"gpu"`, or a number from 0 to 1, the share of the rows for the GPU.
@@ -441,7 +470,96 @@ print(len(sequence), report)
 - **Embedded or frozen Python.** The probe starts `sys.executable`. In a program that embeds Python, or an application packed with a tool such as PyInstaller, that would open the application again. The engine therefore starts it only if its name begins with `python` and `sys.frozen` is not set. Otherwise it uses the CPU, and `probe_reports` says that no probe is available. To use the GPU there, build `ace-probe` from this repository with the same version and pass its path as `probe_program`.
 - **`fork`.** The threads of an engine do not exist in a forked child. Using a parent's engine or kernel there raises `RuntimeError`. Create the engine in the child, or use the `spawn` start method of `multiprocessing`.
 
-## 12. Bringing your own kernel
+## 12. Embedding into a program or service
+
+### Weights from a GGUF file
+
+The library does not read model files, but the quantized tensors of a GGUF file can be passed on as they are. This program runs one feed-forward layer of a Qwen3 model with the reader from `pip install gguf`:
+
+```python
+import numpy as np
+import rust_adaptive_compute_engine as ace
+from gguf import GGUFReader
+
+FORMATS = {"F32": "f32", "Q4_K": "q4_k", "Q6_K": "q6_k"}
+
+
+def weight(tensor):
+    inputs, outputs = (int(n) for n in tensor.shape)
+    return ace.Weight(FORMATS[tensor.tensor_type.name], inputs, outputs, tensor.data.view(np.uint8))
+
+
+def feed_forward(tensors, layer):
+    get = lambda name: tensors[f"blk.{layer}.{name}.weight"]
+    gain = np.array(get("ffn_norm").data)
+    b = ace.ProgramBuilder(len(gain))
+    x = b.input()
+    n = b.binary("mul", b.rms_norm(x, 1e-6), b.constant(gain))
+    gate = b.unary("silu", b.matmul(n, weight(get("ffn_gate"))))
+    h = b.binary("mul", gate, b.matmul(n, weight(get("ffn_up"))))
+    return b.finish(b.binary("add", x, b.matmul(h, weight(get("ffn_down")))))
+
+
+engine = ace.Engine()
+tensors = {t.name: t for t in GGUFReader("model.gguf").tensors}
+kernel = engine.compile(feed_forward(tensors, layer=0))
+hidden = np.random.default_rng(0).standard_normal((512, kernel.input_width), dtype=np.float32)
+out, report = kernel.run(hidden)
+print(out.shape, report)
+```
+
+Tensors in other formats, such as Q5_K or Q8_0, have to be converted to `f32` first.
+
+### Inside a server
+
+| Object | How many | Threads |
+| --- | --- | --- |
+| `Engine` | One per process; it owns the thread pools and the GPU | Shared |
+| `Kernel` | One per program, compiled at startup | Shared; GPU calls wait for each other |
+| `Sequence` | One per conversation or stream | One call at a time |
+
+Calls block until the result is ready. In an asynchronous Python server, run them in a worker thread:
+
+```python
+import asyncio
+
+import numpy as np
+import rust_adaptive_compute_engine as ace
+
+
+def layer(width):
+    w = ace.Weight.from_f32(np.eye(width, dtype=np.float32))
+    b = ace.ProgramBuilder(width)
+    x = b.input()
+    return b.finish(b.attention(b.matmul(x, w), b.matmul(x, w), b.matmul(x, w), heads=4))
+
+
+engine = ace.Engine()  # one per process
+kernel = engine.compile(layer(64))  # shared by all requests
+
+
+async def handle(rows):
+    sequence = kernel.sequence()  # one per conversation
+    out, _ = await asyncio.to_thread(kernel.extend, sequence, rows)
+    return out
+
+
+async def main():
+    requests = [np.ones((n, 64), dtype=np.float32) for n in (5, 50, 500)]
+    for out in await asyncio.gather(*map(handle, requests)):
+        print(out.shape)
+
+
+asyncio.run(main())
+```
+
+- Compile at startup and make one call of each typical size before accepting traffic. On a new machine, creating the engine tests the GPU and the first compilation measures both devices.
+- Each worker process needs its own engine and its own copy of the weights. If the server forks workers, create the engine after the fork; see [Python in other programs](#python-in-other-programs).
+- Keep the cache directory between restarts, for example on a volume, or every start repeats the test.
+- Log `report.recovered` (in Rust `Outcome::Recovered`). It is the only sign that the GPU failed while the answers stayed correct.
+- `gpu_memory_budget` protects other users of an integrated GPU, which shares its memory with the system.
+
+## 13. Bringing your own kernel
 
 If you already have code for two devices, implement `Region` for each and call `run_split`. The rows of the two parts cannot overlap: the output is divided with `split_at_mut`, so the borrow checker enforces it. If the second region returns an error or panics, the first one recomputes its rows.
 
@@ -476,7 +594,7 @@ assert!(matches!(outcome, Outcome::AsPlanned { .. }));
 
 `run_split` does not check that the two regions compute the same function. [examples/custom_region.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/examples/custom_region.rs) also shows recovery from a failure.
 
-## 13. Performance
+## 14. Performance
 
 Measured on 2026-12-26 with an Intel Core i7-1195G7 (4 cores, 8 threads), its Iris Xe integrated GPU with driver 30.0.100.9836 from 2021, 32 GB LPDDR4x-4267, Windows 11 on AC power, and `Precision::Fast`. One laptop does not predict yours: run the benchmark.
 
@@ -551,14 +669,14 @@ cargo run --release --example bench -- ffn 512 6 sustained   # 6 seconds per opt
 cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devices
 ```
 
-## 14. Platform support, limits, and troubleshooting
+## 15. Platform support, limits, and troubleshooting
 
 | Platform | Status |
 | --- | --- |
 | Windows x86-64, DirectX 12 | Tested on a real GPU |
 | Linux x86-64, Vulkan | Tested with a software GPU only |
 | macOS on Apple silicon, Metal | Tested by the CI workflow on a virtualized GPU; speed never measured |
-| Python wheels | The Windows wheel is tested on a real GPU, the Linux x86-64 wheel with a software GPU; the wheels for Linux ARM64 and Intel Macs are built but not run |
+| Python wheels | The Windows wheel is tested on a real GPU, the Linux x86-64 wheel with a software GPU; the Apple silicon wheel on a virtualized Mac, and the Linux ARM64 wheel on an emulated CPU without a GPU; the Intel Mac wheel is built but not run |
 | ARM CPUs | Work through portable code without hand-written vector kernels, so expect low CPU speed |
 | NPUs | Not supported |
 
@@ -577,7 +695,9 @@ cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devic
 
 | Symptom | Check |
 | --- | --- |
-| `gpu_name()` is `None` | Print `probe_reports()`, or run `ace-probe` |
+| `gpu_name` is `None` | Print `probe_reports`, or run `ace-probe` |
+| pip starts to compile Rust code | There is no wheel for this platform or Python; see [the table of wheels](#python-from-pypi) |
+| `TypeError: x must be a 2-dimensional float32 NumPy array` | Convert once with `x.astype(numpy.float32)`; NumPy creates `float64` by default |
 | "no probe is available" | Call `probe_hook()` first in `main`, or pass `probe_program`; in Python see [Python in other programs](#python-in-other-programs) |
 | "remembered; delete the probe cache to retry" | The backend failed within the last seven days; update the driver, then empty the cache directory |
 | The program seems to start twice | Expected during the probe; `probe_hook()` must run before anything with side effects |
@@ -585,7 +705,7 @@ cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devic
 | Output differs slightly between runs | See [reproducibility](#7-policies-precision-and-reproducibility) |
 | The first call to `compile` is slow | Shader compilation and measurement; later programs of the same shape reuse both |
 
-## 15. Build and test
+## 16. Build and test
 
 ```bash
 cargo test --release                      # includes the GPU if one is usable
@@ -611,7 +731,15 @@ pip install .                             # needs Rust; pip fetches maturin
 python tests/test_python_binding.py       # tests the installed package
 ```
 
-The same test variables apply. A pushed tag such as `v0.4.0` makes [release.yml](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/.github/workflows/release.yml) build the wheels, test them, and publish to PyPI. Started by hand, the workflow builds and tests without publishing.
+The same test variables apply. To build a wheel for this platform only, run `pip install maturin` and `maturin build --release`; the result is in `target/wheels`.
+
+### Releasing
+
+1. Raise the version in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and add the changes to `CHANGELOG.md`. Python takes its version from `Cargo.toml`.
+2. Push to `main` and wait for the CI workflow.
+3. Push the tag, for example `v0.4.1`. It must match the version in `Cargo.toml`.
+
+The tag starts [release.yml](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/.github/workflows/release.yml). It runs the Rust tests on three systems, builds the source distribution and five wheels, installs and tests three of them, and publishes to PyPI with Trusted Publishing, so no token is stored. Started by hand, the workflow does everything except publishing. PyPI never accepts the same version twice, and it shows the README of the last release, not of `main`.
 
 ### Changing a shader
 
@@ -623,7 +751,7 @@ ACE_DXC=/path/to/dxc.exe cargo test --lib bake -- --ignored
 
 If a change can alter speed or results, also raise `REVISION` in [mod.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/src/backend/gpu/mod.rs). It discards the verdicts and measurements that users have stored.
 
-## 16. Repository layout
+## 17. Repository layout
 
 | Path | Responsibility |
 | --- | --- |
@@ -644,6 +772,6 @@ If a change can alter speed or results, also raise `REVISION` in [mod.rs](https:
 | [examples](https://github.com/arabangoo/rust_adaptive_compute_engine/tree/main/examples) | Quick start, custom region, benchmark |
 | [tests](https://github.com/arabangoo/rust_adaptive_compute_engine/tree/main/tests) | Correctness, fault injection, and the Python package |
 
-## 17. License
+## 18. License
 
 [Apache-2.0](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/LICENSE)

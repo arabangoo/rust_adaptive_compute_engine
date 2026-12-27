@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 (2026-12-27)
+
+- Documentation only: installation from PyPI with offline machines, embedding into a server, weights from GGUF files, and the release procedure
+
 ## 0.4.0 (2026-12-27)
 
 - Python package with NumPy arrays, type stubs, and wheels for Windows, Linux, and macOS
