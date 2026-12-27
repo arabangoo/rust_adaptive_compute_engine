@@ -370,7 +370,7 @@ fn open_one(
             }
             None => {
                 let result = run_probe(backend, settings, report);
-                // 시험을 시작하지 못한 것은 장치의 문제가 아니므로 기억하지 않는다.
+                // 시험할 장치나 프로그램이 없던 것은 장치의 문제가 아니므로 기억하지 않는다.
                 if let Some(file) = &file
                     && !matches!(result, Err(ProbeError::NotRun(_)))
                 {
@@ -569,6 +569,8 @@ fn run_probe(
             Ok(())
         }
         Some(s) => match field("failed") {
+            // 장치를 찾지 못했다. 빨리 끝나는 일이고, 기억하면 드라이버를 설치해도 한동안 쓰지 못한다.
+            Some(why) if report.adapter.is_empty() => Err(not_run(why.to_owned())),
             Some(why) => failed(why.to_owned()),
             None if s.success() => Err(not_run(format!("{} is not a probe", program.display()))),
             None => failed(format!("the probe process died ({s})")),

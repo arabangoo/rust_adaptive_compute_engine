@@ -629,6 +629,63 @@ fn a_sequence_can_be_extended_truncated_and_cloned() {
     }
 }
 
+/// 꺼낸 값을 여러 조각으로 넣어도, 다른 커널에 넣어도 이어서 계산할 수 있다.
+#[test]
+fn stored_keys_and_values_can_move_to_another_kernel() {
+    let mut rng = Rng(24);
+    let case = AttentionCase::new(&mut rng, 64, ROTARY);
+    let kernel = EXACT_ENGINE.compile(&case.program).unwrap();
+    let other = EXACT_ENGINE.compile(&case.program).unwrap();
+    let (iw, ow) = (AttentionCase::INPUT, kernel.output_width());
+    let x = rng.values(420 * iw);
+    let want = case.want(&x);
+    let width = 64 * ROTARY.kv_heads;
+    for policy in policies(&kernel) {
+        let mut s = kernel.sequence();
+        let mut out = vec![0.0; 300 * ow];
+        kernel
+            .extend_with(policy, &mut s, &x[..300 * iw], &mut out)
+            .unwrap();
+        let mut copy = other.sequence();
+        for rows in [0..100, 100..101, 101..300] {
+            let mut keys = vec![0; rows.len() * width];
+            let mut values = keys.clone();
+            s.export(0, rows, &mut keys, &mut values).unwrap();
+            copy.import(&[(&keys, &values)]).unwrap();
+        }
+        assert_eq!((copy.len(), copy.bytes()), (300, s.bytes()));
+        s.release_gpu_copy();
+        for (kernel, s) in [(&kernel, &mut s), (&other, &mut copy)] {
+            let mut out = vec![0.0; 120 * ow];
+            kernel
+                .extend_with(policy, s, &x[300 * iw..], &mut out)
+                .unwrap();
+            let e = relative_error(&out, &want[300 * ow..]);
+            assert!(e < ATTENTION, "{policy:?}: {e:e}");
+        }
+    }
+
+    let mut s = kernel.sequence();
+    kernel
+        .extend(&mut s, &x[..200 * iw], &mut vec![0.0; 200 * ow])
+        .unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut branch = s.clone();
+    branch.truncate(130);
+    assert_eq!(s.unique_bytes(&mut seen), s.bytes());
+    // 첫 덩어리는 함께 쓰고, 잘린 둘째 덩어리만 새로 생긴다.
+    assert_eq!(branch.unique_bytes(&mut seen), s.bytes() / 2);
+
+    let (mut keys, mut values) = (vec![0; width], vec![0; width]);
+    assert!(s.export(0, 200..201, &mut keys, &mut values).is_err());
+    assert!(s.export(1, 0..1, &mut keys, &mut values).is_err());
+    assert!(s.export(0, 0..2, &mut keys, &mut values).is_err());
+    assert!(s.import(&[]).is_err());
+    assert!(s.import(&[(&keys[1..], &values[1..])]).is_err());
+    assert!(s.import(&[(&keys, &values[1..])]).is_err());
+    assert_eq!(s.len(), 200);
+}
+
 /// 유한하지 않은 행을 잘라 내면 흔적이 남지 않는다.
 #[test]
 fn truncation_removes_bad_rows() {

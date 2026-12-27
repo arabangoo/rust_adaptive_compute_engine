@@ -8,7 +8,7 @@ This document is the complete developer manual. It covers installation, the exec
 
 | Property | Current source tree |
 | --- | --- |
-| Package version | `0.4.1`, alpha; see [CHANGELOG.md](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/CHANGELOG.md) |
+| Package version | `0.5.0`, alpha; see [CHANGELOG.md](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/CHANGELOG.md) |
 | Rust | Edition 2024, Rust 1.89 or later |
 | Python | CPython 3.9 or later with NumPy 1.21 or later; wheels need no Rust toolchain |
 | Default dependencies | `rayon`, `half`, and, through the `gpu` feature, `wgpu` 30, `pollster`, `bytemuck` |
@@ -145,7 +145,7 @@ In both languages the first run takes a few seconds to test the GPU, compile sha
 
 ```bash
 pip install rust_adaptive_compute_engine             # or -U to upgrade
-pip install rust_adaptive_compute_engine==0.4.1      # alpha: pin the version in projects
+pip install rust_adaptive_compute_engine==0.5.0      # alpha: pin the version in projects
 python -c "import rust_adaptive_compute_engine as ace; print(*ace.Engine(cache=False).probe_reports, sep='\n')"
 ```
 
@@ -163,7 +163,7 @@ One wheel serves all versions of CPython from 3.9 (`abi3`). PyPy and the free-th
 For a machine without Internet access, download on a connected one with the same platform and Python version, then copy the directory:
 
 ```bash
-pip download -d wheels rust_adaptive_compute_engine==0.4.1
+pip download -d wheels rust_adaptive_compute_engine==0.5.0
 pip install --no-index --find-links wheels rust_adaptive_compute_engine
 ```
 
@@ -175,7 +175,7 @@ Windows and macOS need nothing besides the graphics driver. Linux needs a Vulkan
 
 ```toml
 [dependencies]
-rust_adaptive_compute_engine = { git = "https://github.com/arabangoo/rust_adaptive_compute_engine", tag = "v0.4.1" }
+rust_adaptive_compute_engine = { git = "https://github.com/arabangoo/rust_adaptive_compute_engine", tag = "v0.5.0" }
 ```
 
 | Feature | Default | Effect |
@@ -281,9 +281,10 @@ branch.truncate(40); // forget the last position
 
 - `heads` is the number of query heads. `kv_heads` must divide it; the query heads share the key heads evenly. Scores are scaled by the square root of the head width.
 - `rotary_base` turns on rotary position embedding. Element `i` of a head is paired with element `i + width / 2`, the layout of Qwen and of Llama weights in Hugging Face format. Llama weights in GGUF files are reordered for a different pairing and do not fit.
-- Keys and values are stored as 16-bit floats. `Sequence::bytes` tells how much memory they take. A GPU keeps a copy of the same size.
+- Keys and values are stored as 16-bit floats. `Sequence::bytes` tells how much memory they take. A GPU keeps a copy of about the same size; `release_gpu_copy` frees it until the next GPU call.
 - The original is always in main memory. After each GPU call the new entries are copied back, so the next call can use the other device, and a GPU failure loses nothing.
 - Results do not depend on how the positions are divided into calls, apart from the rounding differences between [devices](#7-policies-precision-and-reproducibility).
+- `export` copies the keys and values of some positions out of a sequence, and `import` appends them to another one. That way a conversation can be stored in a file, or continue in a kernel compiled later from the same weights. The numbers are the bits of 16-bit floats in the order position, key head, element; the keys are already rotated.
 - The CPU accepts any even head width. The GPU needs a multiple of 8, at most 128; other programs run on the CPU and `kernel.gpu_error()` says why.
 
 [examples/bench.rs](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/examples/bench.rs) builds a complete transformer layer.
@@ -340,16 +341,17 @@ Some drivers terminate the process while a device is being created. No Rust erro
 
 1. The child opens the device, runs every kind of shader, and compares the results with the CPU. It then times the integer kernels against the `f32` kernels and keeps the integer ones only if they are correct and faster.
 2. If it dies, hangs, or gets a wrong answer, the backend is skipped. The engine tries the next one and finally settles for the CPU.
-3. The verdict is stored with the adapter name and driver version. A new driver is tested again. A failure is tested again after seven days.
+3. The verdict is stored with the adapter name and driver version. A new driver is tested again. A failure is tested again after seven days, and a missing GPU every time.
 4. A marker file exists while your process opens the device. If the process dies at that point, the next run finds the marker and avoids the backend.
 
-The child process can be started in three ways:
+The child process can be started in four ways:
 
 | Setup | When to use it |
 | --- | --- |
 | Call `probe_hook()` first in `main` | Normal programs; the program tests with a copy of itself |
 | Ship `ace-probe` in the same directory as the program | `main` cannot be changed |
-| `Engine::builder().probe_program(path)` | The probe lives elsewhere, for example in tests or language bindings |
+| `Engine::builder().probe_program(path)` | The probe lives elsewhere, for example in tests |
+| `Engine::builder().probe_command(command)` | The probe needs arguments: an extension module runs inside an interpreter that has to be told to load it and call `probe_hook()` |
 
 The Python package does this by itself: it starts a second Python interpreter that loads only the extension module. See [Python in other programs](#python-in-other-programs) for the exceptions.
 
@@ -394,6 +396,8 @@ A program that does not fit on the GPU still compiles. It runs on the CPU, and `
 | `Kernel::sequence()` | An empty `Sequence` for this kernel |
 | `Kernel::extend`, `Kernel::extend_with` | Execute any program on the next rows of a sequence; different sequences can run in different threads |
 | `Sequence::len`, `truncate`, `clone`, `bytes` | Inspect, shorten, or branch a sequence |
+| `Sequence::export`, `import` | Copy keys and values out of a sequence and into another |
+| `Sequence::unique_bytes`, `release_gpu_copy` | Count memory shared by branches once; free the GPU copy of an idle sequence |
 | `Kernel::planned_gpu_rows(rows)` | What `Policy::Auto` would currently give the GPU |
 | `Kernel::gpu_error()` | Why this kernel cannot use the GPU |
 | `run_split`, `Region`, `Timing` | The splitter without the engine |
@@ -409,7 +413,7 @@ A program that does not fit on the GPU still compiles. It runs on the CPU, and `
 | `backends(&[Backend])` | Windows: DirectX 12, then Vulkan. Apple systems: Metal. Others: Vulkan |
 | `gpu_memory_budget(bytes)` | Unlimited; counts copies of weights, keys, and values, not temporary buffers |
 | `gpu_timeout(duration)` | 60 seconds, for the probe and for each submission |
-| `probe_program(path)` | See [Opening a GPU safely](#8-opening-a-gpu-safely) |
+| `probe_program(path)`, `probe_command(command)` | See [Opening a GPU safely](#8-opening-a-gpu-safely) |
 
 Environment variables, for Rust and Python:
 
@@ -688,7 +692,7 @@ cargo run --release --example bench -- ffn 512 9 exact       # f32 on both devic
 - Rows are split between one CPU and one GPU. Several GPUs are not used together.
 - A GPU call handles at most 1024 rows at a time; longer inputs are processed in pieces.
 - Attention is causal. There is no padding mask, sliding window, or batch of sequences in one call.
-- A sequence belongs to the kernel that created it and cannot be saved to a file.
+- A sequence belongs to the kernel that created it. Moving it to another kernel or to a file takes `export` and `import`, which the Python package does not have yet.
 - The library is alpha. The API and the cache format can change between versions.
 
 ### Troubleshooting
@@ -737,7 +741,7 @@ The same test variables apply. To build a wheel for this platform only, run `pip
 
 1. Raise the version in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and add the changes to `CHANGELOG.md`. Python takes its version from `Cargo.toml`.
 2. Push to `main` and wait for the CI workflow.
-3. Push the tag, for example `v0.4.1`. It must match the version in `Cargo.toml`.
+3. Push the tag, for example `v0.5.0`. It must match the version in `Cargo.toml`.
 
 The tag starts [release.yml](https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/.github/workflows/release.yml). It runs the Rust tests on three systems, builds the source distribution and five wheels, installs and tests three of them, and publishes to PyPI with Trusted Publishing, so no token is stored. Started by hand, the workflow does everything except publishing. PyPI never accepts the same version twice, and it shows the README of the last release, not of `main`.
 

@@ -5,6 +5,8 @@
 
 use crate::error::{Error, Result};
 use crate::program::MemoryShape;
+use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,6 +63,107 @@ impl Sequence {
             .iter()
             .map(|m| m.chunks.len() * m.shape.chunk_len() * 2)
             .sum()
+    }
+
+    /// [`Self::bytes`]와 같지만 `seen`에 이미 있는 덩어리는 세지 않고, 센 것은 `seen`에 넣는다.
+    ///
+    /// 갈라진 시퀀스들이 함께 쓰는 메모리를 한 번만 셀 때 쓴다.
+    pub fn unique_bytes(&self, seen: &mut HashSet<usize>) -> usize {
+        let mut bytes = 0;
+        for m in &self.memories {
+            let new = |c: &&Arc<Vec<u16>>| seen.insert(Arc::as_ptr(c) as usize);
+            bytes += m.chunks.iter().filter(new).count() * m.shape.chunk_len() * 2;
+        }
+        bytes
+    }
+
+    /// GPU에 있는 사본을 놓는다. 다음에 GPU로 계산할 때 다시 올린다.
+    pub fn release_gpu_copy(&mut self) {
+        for m in &mut self.memories {
+            m.forget_mirror();
+        }
+    }
+
+    /// 프로그램에 `attention`번째로 넣은 어텐션의 키와 값을 `rows`만큼 꺼낸다.
+    ///
+    /// 둘 다 `[자리][키 머리][원소]` 순서의 16비트 부동소수점 비트이고, 키에는 회전이 이미 들어 있다.
+    pub fn export(
+        &self,
+        attention: usize,
+        rows: Range<usize>,
+        keys: &mut [u16],
+        values: &mut [u16],
+    ) -> Result<()> {
+        let count = rows.len();
+        let memory = self.memories.get(attention);
+        let memory = memory.filter(|m| {
+            let len = count * m.shape.heads * m.shape.dim;
+            rows.end <= self.len && (keys.len(), values.len()) == (len, len)
+        });
+        let Some(Memory { shape, chunks, .. }) = memory else {
+            return Err(Error::Shape(format!(
+                "cannot export rows {rows:?} of attention {attention} into {} keys and {} values",
+                keys.len(),
+                values.len()
+            )));
+        };
+        let width = shape.heads * shape.dim;
+        let parts = keys
+            .chunks_exact_mut(width)
+            .zip(values.chunks_exact_mut(width));
+        for (position, (keys, values)) in rows.zip(parts) {
+            let (chunk, slot) = (&chunks[position / CHUNK], position % CHUNK);
+            for (h, keys) in keys.chunks_exact_mut(shape.dim).enumerate() {
+                let at = shape.keys_at(h) + slot * shape.dim;
+                keys.copy_from_slice(&chunk[at..][..shape.dim]);
+            }
+            for (h, values) in values.chunks_exact_mut(shape.dim).enumerate() {
+                let lines = chunk[shape.values_at(h)..].chunks_exact(CHUNK);
+                for (value, line) in values.iter_mut().zip(lines) {
+                    *value = line[slot];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::export`]로 꺼낸 값을 뒤에 잇는다. 어텐션마다 키와 값을 한 쌍씩, 모두 같은 행 수로 준다.
+    ///
+    /// 같은 가중치와 같은 구조의 커널에서 나온 값이어야 한다. 엔진은 크기만 확인한다.
+    pub fn import(&mut self, parts: &[(&[u16], &[u16])]) -> Result<()> {
+        let width = |m: &Memory| m.shape.heads * m.shape.dim;
+        let rows = match (self.memories.first(), parts.first()) {
+            (Some(m), Some((keys, _))) => keys.len() / width(m),
+            _ => 0,
+        };
+        let fits = |(m, (keys, values)): (&Memory, &(&[u16], &[u16]))| {
+            keys.len() == rows * width(m) && values.len() == keys.len()
+        };
+        if parts.len() != self.memories.len() || !self.memories.iter().zip(parts).all(fits) {
+            return Err(Error::Shape(
+                "the imported keys and values do not fit this sequence".into(),
+            ));
+        }
+        let first = self.len;
+        for (m, (keys, values)) in self.memories.iter_mut().zip(parts) {
+            let (shape, width) = (m.shape, width(m));
+            let mut chunks = m.writable(first, rows);
+            for row in 0..rows {
+                let (chunk, slot) = ((first + row) / CHUNK - first / CHUNK, (first + row) % CHUNK);
+                let chunk = &mut *chunks[chunk];
+                for h in 0..shape.heads {
+                    let from = row * width + h * shape.dim;
+                    let at = shape.keys_at(h) + slot * shape.dim;
+                    chunk[at..][..shape.dim].copy_from_slice(&keys[from..][..shape.dim]);
+                    let lines = chunk[shape.values_at(h)..].chunks_exact_mut(CHUNK);
+                    for (line, value) in lines.zip(&values[from..][..shape.dim]) {
+                        line[slot] = *value;
+                    }
+                }
+            }
+        }
+        self.len = first + rows;
+        Ok(())
     }
 
     pub(crate) fn check(&self, kernel: u64) -> Result<()> {

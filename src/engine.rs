@@ -124,8 +124,10 @@ impl EngineBuilder {
     }
 
     /// 인자까지 주어 시험용 프로그램을 띄운다. 그 프로그램은 [`crate::probe_hook`]을 불러야 한다.
-    #[cfg(feature = "python")]
-    pub(crate) fn probe_command(mut self, command: Vec<std::ffi::OsString>) -> Self {
+    ///
+    /// 다른 언어의 확장 모듈처럼 실행 파일이 자기 것이 아닐 때 쓴다. 비어 있으면 기본 방법을 쓴다.
+    #[cfg(feature = "gpu")]
+    pub fn probe_command(mut self, command: Vec<std::ffi::OsString>) -> Self {
         self.gpu.probe.command = command;
         self
     }

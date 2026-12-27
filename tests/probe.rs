@@ -15,6 +15,10 @@ fn main() {
             Ok("abort") => std::process::abort(),
             Ok("hang") => std::thread::sleep(Duration::from_secs(60)),
             Ok("silent") => return,
+            Ok("absent") => {
+                println!("failed\tno adapter");
+                std::process::exit(1);
+            }
             _ => {}
         }
     }
@@ -40,6 +44,7 @@ fn main() {
         ("abort", "died", true, 30),
         ("hang", "did not finish", true, 1),
         ("silent", "not a probe", false, 30),
+        ("absent", "no adapter", false, 30),
     ] {
         let limit = Duration::from_secs(limit);
         let _ = std::fs::remove_dir_all(&dir);

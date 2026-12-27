@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 (2026-12-27)
+
+- `Sequence::export` and `Sequence::import` copy keys and values out of and into a sequence, for example to store a conversation in a file
+- `Sequence::unique_bytes` counts memory shared by branches once, and `Sequence::release_gpu_copy` frees the GPU memory of an idle conversation
+- `EngineBuilder::probe_command` starts the probe with arguments, for extension modules of other languages
+- A machine without a GPU is no longer remembered as such for seven days, so a newly installed driver is found at the next start
+
 ## 0.4.1 (2026-12-27)
 
 - Documentation only: installation from PyPI with offline machines, embedding into a server, weights from GGUF files, and the release procedure
